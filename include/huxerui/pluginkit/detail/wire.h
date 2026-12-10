@@ -78,6 +78,13 @@ public:
     bytes_.insert(bytes_.end(), bytes.begin(), bytes.end());
   }
 
+  /// Writes a length-prefixed CBOR byte string for an embedded request.
+  void Blob(std::span<const std::byte> bytes) {
+    Head(2, bytes.size());
+    RequireSpace(bytes.size());
+    bytes_.insert(bytes_.end(), bytes.begin(), bytes.end());
+  }
+
   Bytes Finish() && { return std::move(bytes_); }
 
 private:
@@ -138,6 +145,15 @@ public:
     if (!IsUtf8(text)) Invalid();
     remaining_ = remaining_.subspan(static_cast<std::size_t>(size));
     return std::string(text);
+  }
+
+  /// Reads a CBOR byte string into storage owned by the caller.
+  Bytes Blob() {
+    const auto size = Head(2);
+    if (size > remaining_.size()) Invalid();
+    const auto bytes = remaining_.first(static_cast<std::size_t>(size));
+    remaining_ = remaining_.subspan(bytes.size());
+    return Bytes(bytes.begin(), bytes.end());
   }
 
   void Finish() const {

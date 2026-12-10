@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -23,9 +24,13 @@ public:
   ~Worker();
 
   std::optional<std::uint32_t> Pid() const noexcept;
+  bool Available() const noexcept { return active_ && !shutting_down_; }
   void Activate(Deadline deadline, std::stop_token stop, bool started, bool wait_for_slot = true);
   Frame Request(Frame request, std::chrono::milliseconds timeout, std::stop_token stop = {},
                 bool wait_for_slot = true, std::shared_ptr<CallGrants> grants = {});
+
+  /// Registers one mount on the package's shared view callback channel and returns its scope ID.
+  std::uint32_t RegisterViewCallbacks(std::uint32_t instance, const std::shared_ptr<ViewCallbackGrants>& view_grants);
   void ValidateFactories(std::stop_token stop);
   void Shutdown(std::chrono::milliseconds timeout = DefaultTimeout) noexcept;
   /// Waits for retirement after shutdown. Android closes this package's channel while neighbors can keep the process.
@@ -33,9 +38,12 @@ public:
   void BeginShutdown(PluginStopReason reason = PluginStopReason::Shutdown) noexcept;
   void Stop() noexcept;
   void Abort(const Error& error) noexcept;
-  bool Available() const noexcept { return active_ && !shutting_down_; }
 
 private:
+  struct ViewCallbackEntry {
+    std::uint32_t instance;
+    std::weak_ptr<ViewCallbackGrants> scope;
+  };
   Frame Request(Frame request, Deadline deadline, std::stop_token stop, bool wait_for_slot,
                 std::shared_ptr<CallGrants> grants, bool started = false);
   Frame Exchange(const Frame& request, Deadline deadline, std::stop_token stop,
@@ -47,6 +55,11 @@ private:
                         CallGrants* grants);
   Frame DispatchStream(Frame request, Deadline deadline, std::stop_token stop,
                        const std::shared_ptr<CallGrants>& grants, StreamIo* sync_io);
+  Frame ReadViewCallback();
+  void WriteViewCallbackReply(const Frame& frame);
+  void CloseViewCallbackChannel() noexcept;
+  void ServeViewCallbacks() noexcept;
+  void RevokeViewCallbacks() noexcept;
 
   template<class Transact>
   Frame ExchangeFrames(const Frame& request, Deadline deadline, std::stop_token stop,
@@ -99,9 +112,15 @@ private:
   std::stop_source generation_stop_;
   std::stop_source callback_stop_;
   std::stop_source exited_stop_;
+  std::mutex view_callbacks_mutex_;
+  std::map<std::uint32_t, ViewCallbackEntry> view_callbacks_;
+  std::thread view_callback_reader_;
+  std::uint32_t next_view_callback_id_ = 0;
+  bool view_callbacks_closed_ = false;
 
 #if defined(__ANDROID__)
   Handle socket_;
+  Handle view_callback_socket_;
   std::atomic<pid_t> pid_{0};
   std::condition_variable exited_;
   std::thread reaper_;
@@ -114,6 +133,8 @@ private:
   Handle process_;
   Handle to_worker_;
   Handle from_worker_;
+  Handle view_callback_output_;
+  Handle view_callback_input_;
   Handle job_;
   std::jthread exit_watch_;
   std::uint32_t pid_ = 0;
@@ -122,6 +143,7 @@ private:
   void Reap(pid_t child) noexcept;
 
   Handle socket_;
+  Handle view_callback_socket_;
   std::atomic<pid_t> pid_{0};
   std::condition_variable exited_;
   std::thread reaper_;

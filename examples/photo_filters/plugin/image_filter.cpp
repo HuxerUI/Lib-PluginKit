@@ -3,7 +3,8 @@
 #include <huxerui/pluginkit/plugin.h>
 
 #if defined(PHOTO_WARM_PANEL)
-#include "photo/effect_panel.h"
+#include "photo/effect_panel.bindings.h"
+#include "photo/studio_theme.h"
 
 #include <huxerui/huxerui.h>
 #endif
@@ -109,19 +110,48 @@ constexpr auto FilterFactory = BindExtension<ImageFilter, PhotoFilter>(Effects);
 #if defined(PHOTO_WARM_PANEL)
 class WarmPanel final : public EffectPanel {
 public:
-  View BuildView(State<float> strength, bool enabled) override {
-    return Column {
-      Text("Warm Tone controls", TextRole::Title),
-      Text::Format("Warmth {}%", static_cast<unsigned>(static_cast<float>(strength))),
-      Slider(strength).Range(0.0F, 100.0F).Step(1.0F).OnChanged([strength](float value) {
-        strength = value;
-      }).With(Enabled(enabled)),
-      Flow {
-        Button("Soft · 35%").With(Enabled(enabled)).OnClick([strength] { strength = 35.0F; }),
-        Button("Golden · 80%").With(Enabled(enabled)).OnClick([strength] { strength = 80.0F; }),
-      }.With(Spacing(8.0F)),
-    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  View BuildView(std::shared_ptr<PanelFeedback> feedback) override {
+    auto controls = Scope([strength = strength_, feedback = std::move(feedback)] {
+      const auto tasks = UseTaskScope();
+      const auto error = UseState(std::string{});
+      const std::string& message = error;
+      return Column {
+        Text("Warm Tone controls", TextRole::Title),
+        message.empty() ? View(Text::Format("Warmth {}%", static_cast<unsigned>(static_cast<float>(strength))))
+                        : View(Text(message).With(Foreground(UseTheme().colors.error))),
+        Slider(strength).Range(0.0F, 100.0F).Step(1.0F).OnChanged([strength](float value) {
+          strength = value;
+        }).OnCommitted([feedback, tasks, error](float value) {
+          if (feedback) (void)tasks.Launch(ReportStrength(error, static_cast<std::uint32_t>(value), {}, feedback));
+        }),
+        Flow {
+          Button("Soft · 35%").OnClick([strength, feedback, tasks, error] {
+            strength = 35.0F;
+            if (feedback) (void)tasks.Launch(ReportStrength(error, 35, "Soft", feedback));
+          }),
+          Button("Golden · 80%").OnClick([strength, tasks, error] {
+            strength = 80.0F;
+            (void)tasks.Launch(ReportStrength(error, 80, "Golden"));
+          }),
+        }.With(Spacing(8.0F)),
+      }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
+    });
+    return StudioTheme(std::move(controls));
   }
+
+private:
+  static Task<void> ReportStrength(State<std::string> error, std::uint32_t strength, std::string preset,
+                                   std::shared_ptr<PanelFeedback> receiver = {}) {
+    error = std::string{};
+    try {
+      if (receiver) co_await receiver->ReportStrength(strength, std::move(preset));
+      else co_await GetService<PanelFeedback>()->ReportStrength(strength, std::move(preset));
+    } catch (const std::exception& failure) {
+      error = failure.what();
+    }
+  }
+
+  State<float> strength_{100.0F};
 };
 
 constexpr auto PanelFactory = BindExtension<EffectPanel, WarmPanel>(EffectPanels);

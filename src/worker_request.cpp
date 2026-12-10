@@ -247,6 +247,95 @@ Frame Worker::DispatchStream(Frame frame, Deadline deadline, std::stop_token sto
       }, deadline, stop, grants.get());
 }
 
+std::uint32_t Worker::RegisterViewCallbacks(std::uint32_t instance, const std::shared_ptr<ViewCallbackGrants>& view_grants) {
+  std::lock_guard lock(view_callbacks_mutex_);
+  if (view_callbacks_closed_ || !Available() || view_grants->stop.stop_requested()) {
+    throw Error(ErrorCode::Closed, "The plugin view is closing");
+  }
+  std::erase_if(view_callbacks_, [](const auto& entry) {
+    const auto scope = entry.second.scope.lock();
+    return !scope || scope->stop.stop_requested();
+  });
+  if (next_view_callback_id_ == UINT32_MAX || view_callbacks_.size() >= 256) {
+    throw Error(ErrorCode::Busy, "The worker view callback scope limit has been reached");
+  }
+  // Mounted views can call the host while there is no command exchange reading from the worker.
+  if (!view_callback_reader_.joinable()) view_callback_reader_ = std::thread([this] { ServeViewCallbacks(); });
+  const auto id = ++next_view_callback_id_;
+  view_callbacks_.emplace(id, ViewCallbackEntry{instance, view_grants});
+  return id;
+}
+
+void Worker::ServeViewCallbacks() noexcept {
+  std::uint32_t callback = 0;
+  try {
+    for (;;) {
+      auto request = ReadViewCallback();
+      const bool stream = request.kind == FrameKind::StreamCall;
+      if ((!stream && request.kind != FrameKind::ServiceCall) || request.code || request.synchronous ||
+          !request.instance || !request.call || !request.operation || !request.callback || request.callback <= callback) {
+        throw Error(ErrorCode::Protocol, "Invalid view callback request");
+      }
+      callback = request.callback;
+      std::shared_ptr<ViewCallbackGrants> view_grants;
+      {
+        // On the view callback channel the call ID identifies a mount on the named extension instance.
+        std::lock_guard lock(view_callbacks_mutex_);
+        if (const auto found = view_callbacks_.find(request.call); found != view_callbacks_.end() &&
+            found->second.instance == request.instance) view_grants = found->second.scope.lock();
+      }
+      Frame reply{};
+      try {
+        if (!view_grants || view_grants->stop.stop_requested() || !Available()) {
+          throw Error(ErrorCode::Closed, "The plugin view is closed");
+        }
+        if (stream && (!view_grants->grants || !view_grants->grants->Has(request.slot))) {
+          throw Error(ErrorCode::Closed, "The view stream is unavailable");
+        }
+        std::stop_source callback_stop;
+        const auto cancel = [&] { callback_stop.request_stop(); };
+        std::stop_callback close_view(view_grants->stop.get_token(), cancel);
+        std::stop_callback close_worker(callback_stop_.get_token(), cancel);
+        std::stop_callback worker_exited(exited_stop_.get_token(), cancel);
+        const auto deadline = std::chrono::steady_clock::now() + DefaultTimeout;
+        const auto token = callback_stop.get_token();
+        CheckExchange(deadline, token);
+        reply = stream ? DispatchStream(request, deadline, token, view_grants->grants, nullptr)
+                       : DispatchService(request, deadline, token, view_grants->grants.get());
+        CheckExchange(deadline, token);
+      } catch (const Error& error) {
+        reply = stream ? MakeStreamReply(request, IoResult<Bytes>::Failure({IoErrorCode::Io, "The view stream is closed"}))
+                       : ErrorReply(error);
+      } catch (...) {
+        reply = stream ? MakeStreamReply(request, IoResult<Bytes>::Failure({IoErrorCode::Io, "The view stream failed"}))
+                       : ErrorReply(Error(ErrorCode::PluginFailed, "Host view callback failed"));
+      }
+      reply.kind = stream ? FrameKind::StreamReply : FrameKind::ServiceReply;
+      reply.call = request.call;
+      reply.instance = request.instance;
+      reply.callback = request.callback;
+      reply.slot = request.slot;
+      WriteViewCallbackReply(reply);
+    }
+  } catch (...) {
+    // Retire the callback scopes for this connection. The command and render channels have their own lifetimes.
+    RevokeViewCallbacks();
+    CloseViewCallbackChannel();
+  }
+}
+
+void Worker::RevokeViewCallbacks() noexcept {
+  std::map<std::uint32_t, ViewCallbackEntry> retired;
+  {
+    std::lock_guard lock(view_callbacks_mutex_);
+    view_callbacks_closed_ = true;
+    retired.swap(view_callbacks_);
+  }
+  for (const auto& [id, entry] : retired) {
+    if (const auto view_grants = entry.scope.lock()) view_grants->Close();
+  }
+}
+
 void Worker::ObserveRequestFailure(bool activate, const Error& error) noexcept {
   if (error.Code() == ErrorCode::WorkerExited) {
     run_->Disconnected();
@@ -445,6 +534,7 @@ void Worker::BeginShutdown(PluginStopReason reason) noexcept {
   }
   request_ready_.notify_all();
   callback_stop_.request_stop();
+  RevokeViewCallbacks();
 }
 
 void Worker::Shutdown(std::chrono::milliseconds timeout) noexcept {

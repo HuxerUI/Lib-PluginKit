@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file
-/// @brief Invocation grants and SDK stream adapters used by generated bindings.
+/// @brief Invocation and view grants and their SDK stream adapters.
 
 #include <huxerui/pluginkit/detail/invocation.h>
 #include <huxerui/stream.h>
@@ -26,7 +26,8 @@ struct ReceiverRegistration {
 class CallGrants : public std::enable_shared_from_this<CallGrants> {
   using Endpoint = std::variant<InputStream, OutputStream, AsyncInputStream, AsyncOutputStream, ReceiverRegistration>;
   struct Slot {
-    Endpoint endpoint;
+    // Mounts share the supplied streams and receiver objects, but track access and output state independently.
+    std::shared_ptr<Endpoint> endpoint;
     bool output_closed = false;
     bool output_failed = false;
   };
@@ -47,7 +48,7 @@ public:
     }
 
     template<class T>
-    T& Get() const { return std::get<T>(slot_->endpoint); }
+    T& Get() const { return std::get<T>(*slot_->endpoint); }
 
   private:
     friend class CallGrants;
@@ -62,7 +63,7 @@ public:
   // Bind arguments before publishing the invocation. Slots are the one-based parameter positions.
   template<class T>
   void Add(std::uint32_t slot, T endpoint) {
-    slots_.at(slot - 1) = std::make_shared<Slot>(Slot{Endpoint(std::move(endpoint))});
+    slots_.at(slot - 1) = std::make_shared<Slot>(Slot{std::make_shared<Endpoint>(std::move(endpoint))});
   }
 
   bool Has(std::uint32_t slot) {
@@ -73,6 +74,17 @@ public:
   void SetDeadline(std::chrono::steady_clock::time_point deadline) {
     std::lock_guard lock(mutex_);
     deadline_ = deadline;
+  }
+
+  /// @brief Creates a grant table for one mount from the factory's original arguments.
+  /// @return Independent grants referring to the same receiver objects and stream instances.
+  std::shared_ptr<CallGrants> CopyForMount() {
+    std::lock_guard lock(mutex_);
+    auto grants = std::make_shared<CallGrants>(slots_.size());
+    for (std::size_t index = 0; index < slots_.size(); ++index) {
+      if (const auto& slot = slots_[index]) grants->slots_[index] = std::make_shared<Slot>(Slot{slot->endpoint});
+    }
+    return grants;
   }
 
   void Revoke() noexcept {
@@ -91,8 +103,8 @@ public:
       if (revoked_) throw Error(ErrorCode::Closed, "The invocation grants have been revoked");
       if (active_) throw Error(ErrorCode::Busy, "An invocation callback is still active");
       for (const auto& slot : slots_) {
-        if (slot && (std::holds_alternative<OutputStream>(slot->endpoint) ||
-                     std::holds_alternative<AsyncOutputStream>(slot->endpoint)) && !slot->output_closed) {
+        if (slot && (std::holds_alternative<OutputStream>(*slot->endpoint) ||
+                     std::holds_alternative<AsyncOutputStream>(*slot->endpoint)) && !slot->output_closed) {
           throw Error(ErrorCode::Io, "The plugin did not successfully close every output stream");
         }
       }
@@ -173,7 +185,7 @@ private:
     std::lock_guard lock(mutex_);
     auto entry = Find(slot);
     if (!entry) throw Error(closed, "The endpoint is outside its owning invocation");
-    if (!std::holds_alternative<T>(entry->endpoint)) {
+    if (!std::holds_alternative<T>(*entry->endpoint)) {
       throw Error(ErrorCode::Protocol, "The invocation endpoint has a different type");
     }
     if constexpr (std::is_same_v<T, OutputStream> || std::is_same_v<T, AsyncOutputStream>) {
@@ -260,6 +272,14 @@ inline IoResult<Bytes> ReceiveStreamReply(std::uint32_t status, hpk_buffer_v1 bu
 class WorkerStreams {
 public:
   explicit WorkerStreams(HostInvocation invocation) : invocation_(std::make_shared<HostInvocation>(invocation)) {}
+  explicit WorkerStreams(std::shared_ptr<ViewEndpoint> view) : view_(std::move(view)) {}
+
+  /// Sends a stream request with the view's callback token and retains its payload until the reply.
+  static Task<IoResult<Bytes>> StreamFromView(HostInvocation invocation, std::uint32_t slot, std::uint32_t operation,
+                                             std::size_t count, Bytes payload) {
+    const WorkerStreams streams(invocation);
+    co_return co_await streams.RequestAsync(slot, operation, count, payload);
+  }
 
   const void* Owner() const noexcept { return invocation_.get(); }
 
@@ -364,7 +384,20 @@ private:
 
   Task<IoResult<Bytes>> Async(std::uint32_t slot, std::uint32_t operation, std::size_t count,
                               std::span<const std::byte> payload, std::stop_token stop) const {
+    if (view_) {
+      if (stop.stop_requested()) throw Error(ErrorCode::Closed, "The view stream operation was cancelled");
+      auto result = co_await view_->Stream(slot, operation, count, Bytes(payload.begin(), payload.end()));
+      if (stop.stop_requested()) throw Error(ErrorCode::Closed, "The view stream operation was cancelled");
+      co_return result;
+    }
     CheckAsyncStream(invocation_->execution, co_await CurrentTaskExecution{}, stop);
+    auto result = co_await RequestAsync(slot, operation, count, payload);
+    if (stop.stop_requested()) throw Error(ErrorCode::Closed, "The stream operation was cancelled");
+    co_return result;
+  }
+
+  Task<IoResult<Bytes>> RequestAsync(std::uint32_t slot, std::uint32_t operation, std::size_t count,
+                                     std::span<const std::byte> payload) const {
     using Completion = CallbackCompletion<IoResult<Bytes>>;
     const auto complete = +[](void* user, std::uint32_t status, hpk_buffer_v1 buffer) noexcept {
       const std::unique_ptr<Completion> reply(static_cast<Completion*>(user));
@@ -374,7 +407,7 @@ private:
         reply->Fail(std::current_exception());
       }
     };
-    auto result = co_await AwaitCallback<IoResult<Bytes>>([&](Completion reply) {
+    co_return co_await AwaitCallback<IoResult<Bytes>>([&](Completion reply) {
       auto* user = new Completion(std::move(reply));
       try {
         Start(slot, operation, count, payload, complete, user);
@@ -384,11 +417,10 @@ private:
       }
       return std::function<void()>{};
     });
-    if (stop.stop_requested()) throw Error(ErrorCode::Closed, "The stream operation was cancelled");
-    co_return result;
   }
 
   std::shared_ptr<HostInvocation> invocation_;
+  std::shared_ptr<ViewEndpoint> view_;
 };
 
 } // namespace huxerui::pluginkit::detail

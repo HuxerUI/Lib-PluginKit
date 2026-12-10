@@ -165,17 +165,21 @@ public final class PluginKit {
             ParcelFileDescriptor[] sockets = ParcelFileDescriptor.createSocketPair();
             try (ParcelFileDescriptor host = sockets[0]; ParcelFileDescriptor worker = sockets[1];
                  ParcelFileDescriptor module = ParcelFileDescriptor.fromFd(moduleFd)) {
-                Parcel data = Parcel.obtain();
-                Parcel reply = Parcel.obtain();
-                try {
-                    data.writeInterfaceToken(DESCRIPTOR);
-                    data.writeString(path);
-                    worker.writeToParcel(data, 0);
-                    module.writeToParcel(data, 0);
-                    if (!slot.control.transact(OPEN, data, reply, 0)) throw new IllegalStateException("Cannot open worker session");
-                    reply.readException();
-                    return new long[]{host.detachFd(), slot.pid, session};
-                } finally { data.recycle(); reply.recycle(); }
+                ParcelFileDescriptor[] viewCallbacks = ParcelFileDescriptor.createSocketPair();
+                try (ParcelFileDescriptor hostViewCallbacks = viewCallbacks[0]; ParcelFileDescriptor workerViewCallbacks = viewCallbacks[1]) {
+                    Parcel data = Parcel.obtain();
+                    Parcel reply = Parcel.obtain();
+                    try {
+                        data.writeInterfaceToken(DESCRIPTOR);
+                        data.writeString(path);
+                        worker.writeToParcel(data, 0);
+                        module.writeToParcel(data, 0);
+                        workerViewCallbacks.writeToParcel(data, 0);
+                        if (!slot.control.transact(OPEN, data, reply, 0)) throw new IllegalStateException("Cannot open worker session");
+                        reply.readException();
+                        return new long[]{host.detachFd(), hostViewCallbacks.detachFd(), slot.pid, session};
+                    } finally { data.recycle(); reply.recycle(); }
+                }
             }
         } catch (Exception error) { release(session, false); throw error; }
     }
@@ -208,5 +212,5 @@ public final class PluginKit {
 
     private static native void nativeInitialize(boolean worker);
     static native void nativeReady();
-    static native void nativeOpen(String path, int socket, int module);
+    static native void nativeOpen(String path, int socket, int module, int viewCallbacks);
 }

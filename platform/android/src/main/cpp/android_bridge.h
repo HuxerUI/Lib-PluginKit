@@ -22,7 +22,7 @@ private:
 };
 
 void CheckAndroidException(JNIEnv* environment, ErrorCode code = ErrorCode::Io);
-struct AndroidSession { int socket; std::uint32_t pid; std::int64_t id; };
+struct AndroidSession { int socket; int view_callbacks; std::uint32_t pid; std::int64_t id; };
 AndroidSession OpenAndroidSession(const std::string& path, int module, std::chrono::milliseconds timeout);
 void CloseAndroidSession(std::int64_t id, bool graceful) noexcept;
 

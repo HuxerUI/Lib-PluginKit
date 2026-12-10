@@ -308,8 +308,15 @@ Use public pure virtual methods with distinct names and a public virtual destruc
 | Custom value | An owning type with a visible `WireCodec<T>` specialization that projects it to a supported wire value |
 | Synchronous method | Return a wire value or `void`. Pass ordinary values by value or `const T&`. Pass `InputStream` and `OutputStream` by value. |
 | Task method | Return `Task<T>` or `Task<void>`. Pass values, `AsyncInputStream`, `AsyncOutputStream`, and invocation callback objects by value. |
+| Extension view | Return `View` by value from a synchronous extension method. Pass ordinary values, callback objects, `AsyncInputStream`, and `AsyncOutputStream`. |
 
-Use structs with fields only for automatic record encoding. Recursive records and bit fields are rejected. Keep raw pointers, reference results, mutable references, borrowed views, and live UI objects such as `View` on in-process-only interfaces. Across processes, pass an owned value or an endpoint from the table.
+Use structs with fields only for automatic record encoding. Recursive records and bit fields are rejected. Keep raw pointers, reference results, mutable references, and borrowed views on in-process-only interfaces.
+
+Link the host and every plugin implementing a `View` contract to `HuxerUI::RemoteRender` from the same checkout. Call the method through the extension handle and put the returned `View` in the host layout. Give a worker view a bounded layout area. Keep the extension handle alive while its view is mounted, and remove an in-process view before stopping or uninstalling its package.
+
+A worker view opens a render connection on mount. Its callbacks, approved host services, and streams use the plugin package's PluginKit callback channel. Unmounting cancels the view's composition tasks and revokes its grants. Use `UseTaskScope()` inside a view to load content asynchronously or report committed changes to the host.
+
+In-process views inherit the host's theme. Worker views inherit the worker application's theme. Set an explicit theme inside the plugin view when it needs particular styles in both modes.
 
 Declare custom mappings in the interface header or in a header it includes. A mapping defines `WireType`, `static WireType Encode(const T&)`, and `static T Decode(WireType)`. Use this for enums, floating-point types, or application values that need validation. The CSV SDK maps a validated separator to text, for example.
 
@@ -426,7 +433,7 @@ Call `ListPlugins()` for the initial catalog and retain the move-only token from
 
 The default preview is a photo editor with an original and a result pane. It opens with a sample photo. Install an effect package to add a tool, choose a strength, and click **Apply**. The filter reports progress and writes the result pixels to a stream. Its returned palette drives the color swatches under the result.
 
-Build the preview using the platform commands below. Then build the two effect packages against its published SDK with the same toolchain, ABI, and configuration.
+Keep a checkout of Lib-RemoteRender beside Lib-PluginKit, or set `REMOTE_RENDER_SOURCE` in both builds. Build the preview using the platform commands below. Then build the two effect packages against its published SDK with the same toolchain, ABI, and configuration.
 
 ```sh
 cmake -S examples/photo_filters/plugin -B build/photo-plugins -G Ninja \
@@ -434,9 +441,9 @@ cmake -S examples/photo_filters/plugin -B build/photo-plugins -G Ninja \
 cmake --build build/photo-plugins
 ```
 
-Launch the preview executable with no arguments, or open the preview APK on Android. Click **Install effect** and choose `build/photo-plugins/packages/mono/Release` or `build/photo-plugins/packages/warm/Release`. The approval shows the package digest. Choose **Run in worker** for Black & White and **Run in app** for Warm Tone to try both modes in the same session. **Open photo** accepts a JPEG or PNG.
+Launch the preview executable with no arguments, or open the preview APK on Android. Click **Install effect** and choose `build/photo-plugins/packages/warm/Release` or `build/photo-plugins/packages/mono/Release`. The approval shows the package digest. For Warm Tone, choose **Run in worker** to try a remotely rendered panel or **Run in app** to mount it in the host process. **Open photo** accepts a JPEG or PNG.
 
-Warm Tone supplies its own slider and presets through the in-process [panel contract](examples/preview/sdk/photo/effect_panel.h). Select **Soft · 35%** or **Golden · 80%**, then click **Apply**. The studio mounts the returned `View` directly. **Remove effect** removes the panel from the view tree and releases its extension handle through the composition lifecycle so the package can finish uninstalling. Black & White uses the studio's strength slider and can run in either mode.
+Warm Tone supplies its own slider and presets through the panel contract. Its controls share the studio's Material theme. Select **Soft · 35%** to exercise a retained callback object or **Golden · 80%** to exercise the approved studio service. **Apply** uses the last strength reported by the panel. **Remove effect** removes the panel from the view tree and releases its extension handle through the composition lifecycle. Black & White uses the studio's strength slider in either mode. [Panel contract](examples/preview/sdk/photo/effect_panel.h) · [Studio theme](examples/preview/sdk/photo/studio_theme.h)
 
 For Android, use the same NDK settings as the [Android CSV build](#android-csv-verification) and pass the matching Android SDK directory as `PHOTO_STUDIO_SDK`. For a debug preview, use `-DCMAKE_BUILD_TYPE=Debug` and select the package's `Debug` folder on the device. On macOS, sign each package library before approving its digest.
 

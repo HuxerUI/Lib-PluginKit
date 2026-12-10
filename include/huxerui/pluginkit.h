@@ -404,6 +404,10 @@ private:
 /// the instance until it finishes. A lazy call started after the handle is released fails with Closed.
 /// For an interface published only in process, keep the handle alive until all uses of the borrowed object,
 /// including Tasks that access it, have finished. Release these handles before awaiting disable or shutdown.
+///
+/// Keep the handle alive while a returned View is mounted. A worker view opens its render session on mount
+/// and displays startup or disconnect errors in the view. Remove an in-process view before releasing this
+/// handle or stopping its package.
 /// @tparam Interface Published C++ interface of the instance.
 /// @see PluginManager::CreateExtension()
 template<class Interface>

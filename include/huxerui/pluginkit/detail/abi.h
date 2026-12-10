@@ -95,11 +95,11 @@ typedef struct hpk_buffer_v1 {
 /// @param result Borrowed encoded result or diagnostic. The buffer can be empty.
 typedef void (HPK_CALL *hpk_complete_v1)(void* user, uint32_t status, hpk_buffer_v1 result);
 
-/// @brief Worker callbacks exposed to the plugin during an invocation.
+/// @brief Worker callbacks exposed to the plugin during an invocation or view mount.
 typedef struct hpk_host_v1 {
   /// @brief Queues a host service or receiver call on the application thread.
-  /// @param invocation ID passed to invoke for the current call.
-  /// @param receiver Receiver parameter position, or zero to use a registered service.
+  /// @param invocation Active invocation token passed to invoke or mounted view token returned by retain_view.
+  /// @param receiver Receiver parameter position, or zero to use a registered host service.
   /// @param service_id Null-terminated callback contract ID.
   /// @param version Callback contract version.
   /// @param fingerprint Null-terminated callback contract fingerprint.
@@ -112,9 +112,10 @@ typedef struct hpk_host_v1 {
   uint32_t (HPK_CALL *call)(uint64_t invocation, uint32_t receiver, const char* service_id, uint32_t version,
                            const char* fingerprint, uint32_t operation, const uint8_t* data,
                            uint32_t size, hpk_complete_v1 complete, void* user);
+
   /// @brief Queues a stream operation on the worker's transport thread.
-  /// @param invocation ID of the call that received the streams.
-  /// @param slot Input or output slot supplied for that call.
+  /// @param invocation Active invocation or mounted view token that owns the stream grants.
+  /// @param slot Input or output slot supplied to the operation.
   /// @param operation Read, write, or close.
   /// @param maximum_bytes Maximum read length, or zero for write and close.
   /// @param payload Write chunk copied before this function returns. Empty for read and close.
@@ -124,6 +125,17 @@ typedef struct hpk_host_v1 {
   /// @return Zero on admission or a PluginKit ErrorCode.
   uint32_t (HPK_CALL *stream)(uint64_t invocation, uint32_t slot, uint32_t operation, uint32_t maximum_bytes,
                              hpk_buffer_v1 payload, hpk_complete_v1 complete, void* user);
+
+  /// @brief Retains a render connection on the current instance and binds its view callbacks.
+  /// @param invocation Token for the active worker call that opens the view.
+  /// @param callback_scope View callback scope ID assigned by the host for this mount.
+  /// @param connection Opaque connection transferred to the worker on success.
+  /// @param close Closes and destroys the retained connection when the worker releases it.
+  /// @param is_open Returns nonzero while the connection can still use its callbacks.
+  /// @param scope Receives the worker token accepted by call and stream while the connection is open.
+  /// @return Zero on transfer or a PluginKit ErrorCode. On failure the caller retains the connection.
+  uint32_t (HPK_CALL *retain_view)(uint64_t invocation, uint32_t callback_scope, void* connection,
+                                  void (HPK_CALL *close)(void*), int32_t (HPK_CALL *is_open)(const void*), uint64_t* scope);
 } hpk_host_v1;
 
 /// @brief Host-verified identity, directories, and settings borrowed for the activation callback.

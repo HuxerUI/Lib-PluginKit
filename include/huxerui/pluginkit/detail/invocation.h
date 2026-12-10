@@ -1,11 +1,14 @@
 #pragma once
 
 /// @file
-/// @brief Shared dispatch and proxies for host services and call-scoped receivers.
+/// @brief Shared dispatch and proxies for host services and receivers in calls and mounted views.
 
 #include <huxerui/task.h>
+#include <huxerui/environment.h>
+#include <huxerui/stream.h>
 #include <huxerui/pluginkit/detail/wire.h>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -31,7 +34,44 @@ struct CurrentTaskExecution {
 
 using TaskExecution = std::weak_ptr<huxerui::detail::TaskExecution>;
 
-/// @brief Worker callback table and identity of the invocation allowed to use it.
+/// @brief Dispatches host requests for the view that owns this environment.
+class ViewEndpoint {
+public:
+  virtual ~ViewEndpoint() = default;
+
+  /// Calls a service when slot is zero, or the receiver granted at that parameter position.
+  virtual Task<Bytes> Call(std::uint32_t slot, ContractInfo contract, std::uint32_t operation, Bytes payload) = 0;
+
+  /// Runs a stream operation on a worker view's granted stream. In-process views hold their streams directly.
+  virtual Task<IoResult<Bytes>> Stream(std::uint32_t, std::uint32_t, std::size_t, Bytes) {
+    throw Error(ErrorCode::Closed, "The view has no granted stream endpoint");
+    co_return IoResult<Bytes>(Bytes{});
+  }
+};
+
+struct ViewServices {
+  std::shared_ptr<ViewEndpoint> endpoint;
+  static ViewServices Default() { return {}; }
+  bool operator==(const ViewServices&) const = default;
+};
+
+using ViewEndpointLookup = std::shared_ptr<ViewEndpoint> (*)();
+inline std::atomic<ViewEndpointLookup> native_view_endpoint_lookup{nullptr};
+
+inline std::shared_ptr<ViewEndpoint> FindViewEndpointInEnvironment() {
+  const auto environment = huxerui::detail::CurrentEnvironment();
+  const auto* value = huxerui::detail::FindEnvironmentValue(environment, typeid(ViewServices));
+  const auto* services = value ? std::any_cast<ViewServices>(value) : nullptr;
+  return services ? services->endpoint : nullptr;
+}
+
+inline std::shared_ptr<ViewEndpoint> CurrentViewEndpoint() {
+  // In-process plugins use the host's lookup so both sides use the same environment key and type information.
+  if (const auto lookup = native_view_endpoint_lookup.load()) return lookup();
+  return FindViewEndpointInEnvironment();
+}
+
+/// @brief Worker callback table and token for an invocation or view mount.
 struct HostInvocation {
   const hpk_host_v1* host = nullptr;
   std::uint64_t id = 0;
@@ -47,7 +87,7 @@ inline bool HasExecutionOwner(const TaskExecution& execution) noexcept {
   return execution.owner_before(empty) || empty.owner_before(execution);
 }
 
-/// @brief Worker-side endpoint for an authorized service or an invocation-scoped receiver.
+/// @brief Worker-side endpoint for an authorized host service or receiver.
 class HostEndpoint {
 public:
   /// @brief Binds to the worker invocation and the selected callback target.
@@ -56,9 +96,23 @@ public:
   explicit HostEndpoint(HostInvocation invocation, std::uint32_t receiver = 0)
       : invocation_(invocation), receiver_(receiver) {}
 
+  /// Binds a receiver proxy to the view that received the host object.
+  HostEndpoint(std::shared_ptr<ViewEndpoint> view, std::uint32_t receiver)
+      : receiver_(receiver), view_(std::move(view)) {}
+
+  /// Routes a view request through the token retained at mount time, independently of the opening RPC's Task.
+  static HostEndpoint Mounted(HostInvocation invocation, std::uint32_t receiver) {
+    HostEndpoint endpoint(invocation, receiver);
+    endpoint.mounted_ = true;
+    return endpoint;
+  }
+
+  const std::shared_ptr<ViewEndpoint>& View() const noexcept { return view_; }
+  std::uint32_t Slot() const noexcept { return receiver_; }
+
   void Start(ContractInfo service, std::uint32_t operation, std::span<const std::byte> request,
              const TaskExecution& execution, CallbackCompletion<Bytes> complete) const {
-    if (!invocation_.host || !SameExecution(execution, invocation_.execution)) {
+    if (!invocation_.host || (!mounted_ && !SameExecution(execution, invocation_.execution))) {
       const auto code = receiver_ ? ErrorCode::ReceiverClosed : ErrorCode::ServiceUnavailable;
       throw Error(code, "The proxy is outside its owning invocation");
     }
@@ -100,6 +154,8 @@ private:
 
   HostInvocation invocation_;
   std::uint32_t receiver_;
+  std::shared_ptr<ViewEndpoint> view_;
+  bool mounted_ = false;
 };
 
 // The plugin owns its thread-local storage even when it is loaded into the host process.
@@ -109,6 +165,7 @@ struct Invocation {
   void* services = nullptr;
   std::shared_ptr<void> (*find_service)(void*, ContractInfo) = nullptr;
   std::stop_token stop;
+  ViewEndpointLookup find_view_endpoint = nullptr;
 };
 
 inline thread_local const Invocation* synchronous_invocation = nullptr;
@@ -166,6 +223,10 @@ Result DecodeResult(std::span<const std::byte> payload) {
 
 template<class Result, class Interface>
 Task<Result> InvokeHost(HostEndpoint endpoint, ContractInfo contract, std::uint32_t operation, Bytes request) {
+  if (auto view = endpoint.View()) {
+    auto result = co_await view->Call(endpoint.Slot(), contract, operation, std::move(request));
+    co_return DecodeResult<Result, Interface>(result);
+  }
   auto execution = co_await CurrentTaskExecution{};
   auto response = co_await AwaitCallback<Bytes>([&](CallbackCompletion<Bytes> complete) {
     endpoint.Start(contract, operation, request, execution, std::move(complete));

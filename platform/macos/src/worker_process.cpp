@@ -25,9 +25,10 @@ struct SpawnAttributes {
   posix_spawnattr_t value{};
 };
 
-pid_t Spawn(const std::filesystem::path& executable, int socket, const std::filesystem::path& module) {
-  Handle socket_copy(::fcntl(socket, F_DUPFD_CLOEXEC, WorkerSocket + 1));
-  if (!socket_copy) PosixError(ErrorCode::Io, "Cannot duplicate worker socket");
+pid_t Spawn(const std::filesystem::path& executable, int socket, int view_callback_socket, const std::filesystem::path& module) {
+  Handle socket_copy(::fcntl(socket, F_DUPFD_CLOEXEC, WorkerViewCallbackSocket + 1));
+  Handle view_callback_copy(::fcntl(view_callback_socket, F_DUPFD_CLOEXEC, WorkerViewCallbackSocket + 1));
+  if (!socket_copy || !view_callback_copy) PosixError(ErrorCode::Io, "Cannot duplicate worker socket");
 
   SpawnActions actions;
   for (const auto fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
@@ -36,11 +37,13 @@ pid_t Spawn(const std::filesystem::path& executable, int socket, const std::file
   }
   CheckSpawn(::posix_spawn_file_actions_adddup2(&actions.value, socket_copy.get(), WorkerSocket),
              "Cannot pass worker socket");
+  CheckSpawn(::posix_spawn_file_actions_adddup2(&actions.value, view_callback_copy.get(), WorkerViewCallbackSocket),
+             "Cannot pass worker view callback socket");
 
   SpawnAttributes attributes;
   CheckSpawn(::posix_spawnattr_setpgroup(&attributes.value, 0), "Cannot set the worker process group");
   sigset_t mask{};
-  ::sigemptyset(&mask);
+  sigemptyset(&mask);
   CheckSpawn(::posix_spawnattr_setsigmask(&attributes.value, &mask), "Cannot set the worker signal mask");
   constexpr short flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT;
   CheckSpawn(::posix_spawnattr_setflags(&attributes.value, flags), "Cannot set worker spawn flags");
@@ -69,21 +72,13 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
                std::shared_ptr<PluginRun> run, [[maybe_unused]] Deadline start_deadline)
     : services_(std::move(services)), callbacks_(std::move(callbacks)), startup_(std::move(startup)),
       run_(std::move(run)) {
-  int sockets[2];
-  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
-    PosixError(ErrorCode::Io, "Cannot create worker socket");
-  }
-  socket_.reset(sockets[0]);
-  Handle peer(sockets[1]);
-  const int enabled = 1;
-  for (const auto fd : sockets) {
-    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
-        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {
-      PosixError(ErrorCode::Io, "Cannot configure worker socket");
-    }
-  }
-  const auto child = Spawn(executable, peer.get(), module);
+  auto [host, peer] = WorkerSocketPair();
+  auto [view_callbacks, view_callback_peer] = WorkerSocketPair();
+  socket_ = std::move(host);
+  view_callback_socket_ = std::move(view_callbacks);
+  const auto child = Spawn(executable, peer.get(), view_callback_peer.get(), module);
   peer.reset();
+  view_callback_peer.reset();
   StartReaper(child);
 }
 

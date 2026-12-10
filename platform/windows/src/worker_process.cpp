@@ -26,7 +26,7 @@ Pipe CreateWorkerPipe(bool child_reads) {
 
 class HandleList {
 public:
-  explicit HandleList(std::array<HANDLE, 2>& handles) {
+  explicit HandleList(std::span<HANDLE> handles) {
     SIZE_T size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
     if (!size) WindowsError(ErrorCode::Io, "Cannot size worker handle list");
@@ -36,7 +36,7 @@ public:
       WindowsError(ErrorCode::Io, "Cannot initialize worker handle list");
     }
     list_.reset(list);
-    if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), sizeof(handles),
+    if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), handles.size_bytes(),
                                    nullptr, nullptr)) {
       WindowsError(ErrorCode::Io, "Cannot set worker handle list");
     }
@@ -61,7 +61,9 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
       run_(std::move(run)) {
   auto request = CreateWorkerPipe(true);
   auto response = CreateWorkerPipe(false);
-  std::array handles{request.read.get(), response.write.get()};
+  auto view_callback_request = CreateWorkerPipe(false);
+  auto view_callback_reply = CreateWorkerPipe(true);
+  std::array handles{request.read.get(), response.write.get(), view_callback_reply.read.get(), view_callback_request.write.get()};
   HandleList inherit(handles);
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
@@ -77,7 +79,9 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
 
   std::wstring command = L"\"" + executable.native() + L"\" " +
       std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[0])) + L" " +
-      std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[1])) + L" \"" + module.native() + L"\"";
+      std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[1])) + L" " +
+      std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[2])) + L" " +
+      std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[3])) + L" \"" + module.native() + L"\"";
   PROCESS_INFORMATION created{};
   const auto working_directory = executable.parent_path();
   // Attach the suspended worker to the kill-on-close job before it can load the plugin.
@@ -101,6 +105,8 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
   process_ = std::move(process);
   to_worker_ = std::move(request.write);
   from_worker_ = std::move(response.read);
+  view_callback_output_ = std::move(view_callback_reply.write);
+  view_callback_input_ = std::move(view_callback_request.read);
   // A worker can exit while the host is servicing a callback and has no pipe read pending.
   exit_watch_ = std::jthread([this] {
     if (WaitForSingleObject(process_.get(), INFINITE) == WAIT_OBJECT_0) ObserveProcessExit();
@@ -109,6 +115,7 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
 
 Worker::~Worker() {
   Stop();
+  if (view_callback_reader_.joinable()) view_callback_reader_.join();
   if (exit_watch_.joinable()) exit_watch_.join();
 }
 
@@ -141,6 +148,23 @@ void Worker::ObserveProcessExit() noexcept {
   if (GetExitCodeProcess(process_.get(), &code)) exit_code = static_cast<std::uint32_t>(code);
   exited_stop_.request_stop();
   run_->WorkerExited(exit_code);
+}
+
+Frame Worker::ReadViewCallback() {
+  return ReadFrame([this](std::span<std::byte> bytes) {
+    ReadAll(view_callback_input_.get(), bytes, ErrorCode::WorkerExited, "Cannot read view callback");
+  });
+}
+
+void Worker::WriteViewCallbackReply(const Frame& frame) {
+  WriteFrame([this](std::span<const std::byte> bytes) {
+    WriteAll(view_callback_output_.get(), bytes, ErrorCode::WorkerExited, "Cannot write view callback reply");
+  }, frame);
+}
+
+void Worker::CloseViewCallbackChannel() noexcept {
+  view_callback_output_.reset();
+  view_callback_input_.reset();
 }
 
 Frame Worker::Exchange(const Frame& request, Deadline deadline, std::stop_token stop,

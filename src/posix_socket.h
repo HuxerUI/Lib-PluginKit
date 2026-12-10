@@ -14,6 +14,32 @@ inline constexpr int WorkerSocket = 3;
 #if defined(__linux__)
 inline constexpr int WorkerModule = 4;
 #endif
+inline constexpr int WorkerViewCallbackSocket = 5;
+
+inline std::array<Handle, 2> WorkerSocketPair() {
+  int descriptors[2];
+#if defined(__linux__)
+  constexpr int type = SOCK_STREAM | SOCK_CLOEXEC;
+#else
+  constexpr int type = SOCK_STREAM;
+#endif
+  if (::socketpair(AF_UNIX, type, 0, descriptors) != 0) {
+    PosixError(ErrorCode::Io, "Cannot create worker socket");
+  }
+  std::array sockets{Handle(descriptors[0]), Handle(descriptors[1])};
+#if !defined(__linux__)
+  for (const auto fd : descriptors) {
+    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) PosixError(ErrorCode::Io, "Cannot configure worker socket");
+#if defined(__APPLE__)
+    const int enabled = 1;
+    if (::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {
+      PosixError(ErrorCode::Io, "Cannot configure worker socket");
+    }
+#endif
+  }
+#endif
+  return sockets;
+}
 
 class SocketStream {
 public:

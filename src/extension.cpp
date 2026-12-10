@@ -60,6 +60,7 @@ public:
 
   void Release() noexcept override {
     if (released_.exchange(true)) return;
+    CloseViews();
     RetireWhenIdle();
   }
 
@@ -72,6 +73,15 @@ public:
     auto work = [self = shared_from_this(), operation, request = std::move(request), grants = std::move(grants)]
         (std::stop_token stop) mutable {
       return self->Invoke(operation, std::move(request), false, stop, std::move(grants));
+    };
+    co_return co_await RunTransport(std::move(work));
+  }
+
+  Task<Bytes> OpenWorkerView(std::uint32_t operation, Bytes request, std::shared_ptr<ViewCallbackGrants> view_grants) override {
+    RejectServiceReentry(co_await CurrentTaskExecution{});
+    auto work = [self = shared_from_this(), operation, request = std::move(request), view_grants = std::move(view_grants)]
+        (std::stop_token stop) mutable {
+      return self->Invoke(operation, std::move(request), false, stop, {}, view_grants);
     };
     co_return co_await RunTransport(std::move(work));
   }
@@ -153,7 +163,7 @@ private:
   }
 
   Bytes Invoke(std::uint32_t operation, Bytes request, bool synchronous,
-               std::stop_token stop, std::shared_ptr<CallGrants> grants) {
+               std::stop_token stop, std::shared_ptr<CallGrants> grants, const std::shared_ptr<ViewCallbackGrants>& view_grants = {}) {
     const RevokeGrants revoke{grants};
     Check();
     if (request.size() > MaxPayload) throw Error(ErrorCode::PayloadTooLarge, "Request exceeds the byte limit");
@@ -175,6 +185,13 @@ private:
     const auto deadline = std::chrono::steady_clock::now() + timeout_;
     const auto instance = EnsureInstance(deadline, synchronous, stop);
     if (released_ || admission_.stop_requested()) throw Closed();
+    if (view_grants) {
+      Writer writer;
+      writer.Array(2);
+      Codec<std::uint32_t>::Write(writer, instance.worker->RegisterViewCallbacks(instance.id, view_grants));
+      writer.Blob(request);
+      request = std::move(writer).Finish();
+    }
     Frame frame{static_cast<std::uint32_t>(Command::Invoke), instance.id, operation, std::move(request)};
     frame.synchronous = synchronous;
     return instance.worker->Request(std::move(frame), Remaining(deadline), stop, !synchronous, grants).payload;
@@ -286,7 +303,7 @@ public:
     CheckDeadline(deadline);
     auto local = NewInvocation();
     local->grants = revoke.grants;
-    const Invocation invocation{{}, {}, local.get(), FindService, {}};
+    const Invocation invocation{{}, {}, local.get(), FindService, {}, FindViewEndpointInEnvironment};
     const auto previous = binding_->set_invocation(&invocation);
     struct Restore {
       const hpk_plugin_v1& binding;
@@ -376,6 +393,10 @@ public:
       return std::function<void()>{};
     };
     co_await AwaitCallback<void>(std::move(start));
+  }
+
+  ServiceDispatch ResolveViewService(ContractInfo contract) const {
+    return RequireHostService(services_, contract).dispatch;
   }
 
   TaskScope tasks;
@@ -556,6 +577,14 @@ public:
     co_await AwaitCallback<void>(std::move(start));
   }
 
+  Task<Bytes> CallViewService(ContractInfo contract, std::uint32_t operation, Bytes payload) override {
+    Check();
+    const auto call = plugin_->ResolveViewService(contract);
+    if (!call) throw Error(ErrorCode::ServiceUnavailable, "This host service needs generated bindings");
+    CallbackScope scope(co_await CurrentTaskExecution{});
+    co_return co_await call(operation, std::move(payload));
+  }
+
 private:
   std::shared_ptr<LocalPlugin> plugin_;
   std::shared_ptr<LocalInstance> instance_;
@@ -662,6 +691,15 @@ Bytes ExtensionTarget::CallWorkerSync(std::uint32_t, Bytes, std::shared_ptr<Call
 Task<Bytes> ExtensionTarget::CallWorker(std::uint32_t operation, Bytes request,
                                         std::shared_ptr<CallGrants> grants) {
   co_return CallWorkerSync(operation, std::move(request), std::move(grants));
+}
+
+Task<Bytes> ExtensionTarget::OpenWorkerView(std::uint32_t, Bytes, std::shared_ptr<ViewCallbackGrants>) {
+  throw Error(ErrorCode::UnsupportedMode, "The extension does not run in a worker");
+  co_return Bytes{};
+}
+Task<Bytes> ExtensionTarget::CallViewService(ContractInfo, std::uint32_t, Bytes) {
+  throw Error(ErrorCode::ServiceUnavailable, "The extension does not provide a view service context");
+  co_return Bytes{};
 }
 
 } // namespace huxerui::pluginkit::detail

@@ -27,13 +27,14 @@ struct SpawnAttributes {
 
 Handle DuplicateForSpawn(int fd) {
   // Keep the source descriptors above the destination slots used by the spawn actions.
-  Handle copy(::fcntl(fd, F_DUPFD_CLOEXEC, WorkerModule + 1));
+  Handle copy(::fcntl(fd, F_DUPFD_CLOEXEC, WorkerViewCallbackSocket + 1));
   if (!copy) PosixError(ErrorCode::Io, "Cannot duplicate worker file descriptor");
   return copy;
 }
 
-pid_t Spawn(const std::filesystem::path& executable, int socket, int module) {
+pid_t Spawn(const std::filesystem::path& executable, int socket, int view_callback_socket, int module) {
   const auto socket_copy = DuplicateForSpawn(socket);
+  const auto view_callback_copy = DuplicateForSpawn(view_callback_socket);
   const auto module_copy = DuplicateForSpawn(module);
   SpawnActions actions;
   for (const auto fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
@@ -44,7 +45,9 @@ pid_t Spawn(const std::filesystem::path& executable, int socket, int module) {
              "Cannot pass worker socket");
   CheckSpawn(::posix_spawn_file_actions_adddup2(&actions.value, module_copy.get(), WorkerModule),
              "Cannot pass verified plugin file");
-  CheckSpawn(::posix_spawn_file_actions_addclosefrom_np(&actions.value, WorkerModule + 1),
+  CheckSpawn(::posix_spawn_file_actions_adddup2(&actions.value, view_callback_copy.get(), WorkerViewCallbackSocket),
+             "Cannot pass worker view callback socket");
+  CheckSpawn(::posix_spawn_file_actions_addclosefrom_np(&actions.value, WorkerViewCallbackSocket + 1),
              "Cannot restrict worker file descriptors");
 
   SpawnAttributes attributes;
@@ -70,14 +73,13 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
                std::shared_ptr<PluginRun> run, [[maybe_unused]] Deadline start_deadline)
     : services_(std::move(services)), callbacks_(std::move(callbacks)), startup_(std::move(startup)),
       run_(std::move(run)) {
-  int sockets[2];
-  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) {
-    PosixError(ErrorCode::Io, "Cannot create worker socket");
-  }
-  socket_.reset(sockets[0]);
-  Handle peer(sockets[1]);
-  const auto child = Spawn(executable, peer.get(), verified_module.get());
+  auto [host, peer] = WorkerSocketPair();
+  auto [view_callbacks, view_callback_peer] = WorkerSocketPair();
+  socket_ = std::move(host);
+  view_callback_socket_ = std::move(view_callbacks);
+  const auto child = Spawn(executable, peer.get(), view_callback_peer.get(), verified_module.get());
   peer.reset();
+  view_callback_peer.reset();
   StartReaper(child);
 }
 

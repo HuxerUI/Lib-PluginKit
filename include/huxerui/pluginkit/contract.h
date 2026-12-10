@@ -15,14 +15,20 @@
 ///
 /// Place it on the class definition, as in `class HPK_REMOTE Importer`. Declare a public virtual
 /// destructor and public pure virtual operations with unique names. Operations may return a synchronous
-/// value, void, or HuxerUI Task<T>. Pass Task arguments by value. Synchronous methods can also borrow
+/// value, void, or HuxerUI Task<T>. Pass arguments to Task methods by value. Synchronous methods can also borrow
 /// supported ordinary values by const reference for the duration of the call.
 /// Declare ordinary values and invocation endpoints in any order. Synchronous methods take InputStream
 /// and OutputStream. Task methods take AsyncInputStream and AsyncOutputStream and can also accept
 /// std::shared_ptr<T> to an HPK_REMOTE interface with Task operations. A null pointer omits that callback.
-/// Each stream or callback is granted for the invocation that receives it. Await callbacks from that
-/// invocation or an awaited child Task. Access expires at completion or cancellation. Successfully
+/// For ordinary calls, each stream or callback is granted for the invocation that receives it. Await callbacks from
+/// that invocation or an awaited child Task. Access expires at completion or cancellation. Successfully
 /// close every supplied output before returning.
+///
+/// An extension operation can also return HuxerUI View by value. A worker view connects when it is
+/// mounted. View methods can accept async streams and callback objects by value. In worker mode their
+/// grants belong to that mount and expire on removal or disconnect. Close an output stream when the
+/// view finishes writing to it.
+///
 /// Leave operations able to throw so the binding can report failures. The generated identity uses
 /// the qualified C++ name and version 1. The macro expands to an annotation only during SDK generation.
 #if defined(HPK_GENERATOR)
@@ -98,7 +104,7 @@ struct ExtensionPoint {
 template<class Interface>
 class ExtensionHandle;
 
-/// @brief Typed handle for calling a host service during a plugin invocation.
+/// @brief Typed handle for calling a host service from a plugin invocation or a mounted view.
 /// @tparam Interface Published service interface with a Contract specialization.
 /// @see GetService()
 template<class Interface>
@@ -136,7 +142,7 @@ enum class ErrorCode : std::uint32_t {
   Disabled,
   /// The registered contract, manifest, or exported descriptor did not match.
   ContractMismatch,
-  /// The manager, extension instance, or plugin activation is closed.
+  /// The manager, extension instance, mounted view, or plugin activation is closed.
   Closed,
   /// A managed call exhausted its time budget, including time in the queue.
   DeadlineExceeded,
@@ -150,13 +156,13 @@ enum class ErrorCode : std::uint32_t {
   PayloadTooLarge,
   /// The installed package was not authorized to call the requested host service.
   ServiceDenied,
-  /// The host service cannot be used in the current plugin call context.
+  /// The host service cannot be used from the current invocation or view.
   ServiceUnavailable,
   /// An active host service or receiver callback blocked a manager or worker operation.
   ReentrantCall,
   /// The caller cancelled the operation.
   Cancelled,
-  /// The receiver no longer belongs to an active call.
+  /// The receiver no longer belongs to an active invocation or view mount.
   ReceiverClosed,
   /// The selected execution mode is unavailable for this package or contract.
   UnsupportedMode,

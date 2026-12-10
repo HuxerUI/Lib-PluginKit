@@ -13,6 +13,7 @@ Worker::Worker(const std::filesystem::path&, const std::filesystem::path& module
   const auto session = OpenAndroidSession(PathText(module), verified.get(),
       std::min(DefaultTimeout, std::chrono::duration_cast<std::chrono::milliseconds>(start_deadline - std::chrono::steady_clock::now())));
   socket_.reset(session.socket);
+  view_callback_socket_.reset(session.view_callbacks);
   pid_ = static_cast<pid_t>(session.pid);
   session_ = session.id;
   run_->SetPid(session.pid);
@@ -24,13 +25,18 @@ Worker::Worker(const std::filesystem::path&, const std::filesystem::path& module
       std::lock_guard lock(stop_);
       pid_ = 0;
       exited_stop_.request_stop();
+      ::shutdown(view_callback_socket_.get(), SHUT_RDWR);
       run_->WorkerExited({}, {});
       exited_.notify_all();
     });
   } catch (...) { Stop(); throw; }
 }
 
-Worker::~Worker() { Stop(); if (reaper_.joinable()) reaper_.join(); }
+Worker::~Worker() {
+  Stop();
+  if (view_callback_reader_.joinable()) view_callback_reader_.join();
+  if (reaper_.joinable()) reaper_.join();
+}
 
 std::optional<std::uint32_t> Worker::Pid() const noexcept {
   const auto pid = pid_.load();
@@ -48,6 +54,7 @@ void Worker::Stop() noexcept {
   generation_stop_.request_stop();
   CloseAndroidSession(session_, graceful_shutdown_);
   ::shutdown(socket_.get(), SHUT_RDWR);
+  ::shutdown(view_callback_socket_.get(), SHUT_RDWR);
 }
 
 void Worker::WaitForExit(std::chrono::milliseconds timeout) {
@@ -57,6 +64,18 @@ void Worker::WaitForExit(std::chrono::milliseconds timeout) {
     throw Error(ErrorCode::DeadlineExceeded, "The retired Android package channel has not closed");
   }
 }
+
+Frame Worker::ReadViewCallback() {
+  const SocketStream stream(view_callback_socket_.get());
+  return ReadFrame([&](std::span<std::byte> bytes) { stream.Read(bytes); });
+}
+
+void Worker::WriteViewCallbackReply(const Frame& frame) {
+  const SocketStream stream(view_callback_socket_.get());
+  WriteFrame([&](std::span<const std::byte> bytes) { stream.Write(bytes); }, frame);
+}
+
+void Worker::CloseViewCallbackChannel() noexcept { ::shutdown(view_callback_socket_.get(), SHUT_RDWR); }
 
 Frame Worker::Exchange(const Frame& request, Deadline deadline, std::stop_token stop, const std::shared_ptr<CallGrants>& grants) {
   const SocketStream stream(socket_.get(), deadline, invocation_cancel_.get_token());

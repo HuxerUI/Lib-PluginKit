@@ -84,11 +84,13 @@ private:
 
 /// @brief Synchronously obtains a typed handle for a host service.
 ///
-/// Call service methods through operator->(). The binding resolves the current managed invocation and checks
-/// the package's grant when the method runs. Await Task methods from that invocation or an awaited child Task.
+/// Call service methods through operator->(). The binding resolves the current invocation or mounted view
+/// and checks the package's grant when the method runs. Await Task methods from a managed invocation or
+/// launch them through the mounted view's UseTaskScope().
 /// Synchronous service methods require a synchronous managed in-process invocation.
-/// @tparam Interface Host service interface with a Contract specialization. Worker calls require HPK_REMOTE bindings.
-/// @return Typed handle that resolves the current invocation on use.
+/// @tparam Interface Host service interface with a Contract specialization. Worker and mounted view calls require
+/// HPK_REMOTE bindings.
+/// @return Typed handle that resolves the current invocation or mounted view on use.
 /// @see PluginManager::ProvideService(), InstallOptions
 template<class Interface>
 ServiceHandle<Interface> GetService() {
@@ -245,7 +247,12 @@ constexpr hpk_plugin_v1 BindPlugin(const std::array<hpk_extension_v1, Count>& ex
         }
       },
       [](const void* context) noexcept -> const void* {
-        return std::exchange(synchronous_invocation, static_cast<const Invocation*>(context));
+        const auto* invocation = static_cast<const Invocation*>(context);
+        if (invocation && invocation->find_view_endpoint) {
+          // A view can compose later. Keep the host's lookup function beyond this invocation.
+          native_view_endpoint_lookup.store(invocation->find_view_endpoint);
+        }
+        return std::exchange(synchronous_invocation, invocation);
       },
       [](const void* context) -> void* {
         return new InvocationScope(*static_cast<const Invocation*>(context));

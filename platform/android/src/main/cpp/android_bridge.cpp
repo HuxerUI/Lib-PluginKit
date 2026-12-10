@@ -59,12 +59,14 @@ AndroidSession OpenAndroidSession(const std::string& path, int module, std::chro
   auto name = android::Utf8ToJavaString(environment, path);
   auto result = static_cast<jlongArray>(environment->CallStaticObjectMethod(plugin_kit, method, name.Get(), module, static_cast<jlong>(timeout.count())));
   CheckAndroidException(environment, ErrorCode::WorkerExited);
-  std::array<jlong, 3> values{};
-  if (!result || environment->GetArrayLength(result) != 3) throw Error(ErrorCode::Protocol, "Invalid Android session");
-  environment->GetLongArrayRegion(result, 0, 3, values.data());
+  std::array<jlong, 4> values{};
+  if (!result || environment->GetArrayLength(result) != static_cast<jsize>(values.size())) {
+    throw Error(ErrorCode::Protocol, "Invalid Android session");
+  }
+  environment->GetLongArrayRegion(result, 0, static_cast<jsize>(values.size()), values.data());
   environment->DeleteLocalRef(result);
   CheckAndroidException(environment);
-  return {static_cast<int>(values[0]), static_cast<std::uint32_t>(values[1]), values[2]};
+  return {static_cast<int>(values[0]), static_cast<int>(values[1]), static_cast<std::uint32_t>(values[2]), values[3]};
 }
 
 void CloseAndroidSession(std::int64_t id, bool graceful) noexcept {
@@ -119,7 +121,9 @@ Java_org_huxerui_lib_pluginkit_PluginKit_nativeInitialize(JNIEnv* environment, j
   try {
     environment->GetJavaVM(&java_vm);
     if (!plugin_kit) plugin_kit = static_cast<jclass>(environment->NewGlobalRef(type));
-    if (worker && !worker_application) worker_application.emplace(+[]() -> View { return {}; });
+    if (worker && !worker_application) {
+      worker_application.emplace(+[]() -> View { return {}; }, AppOptions{.show_debug_overlay = false});
+    }
   } catch (const std::exception& error) { ThrowJava(environment, error); }
 }
 
@@ -130,9 +134,11 @@ Java_org_huxerui_lib_pluginkit_PluginKit_nativeReady(JNIEnv* environment, jclass
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_huxerui_lib_pluginkit_PluginKit_nativeOpen(JNIEnv* environment, jclass, jstring path, jint socket, jint module) {
+Java_org_huxerui_lib_pluginkit_PluginKit_nativeOpen(JNIEnv* environment, jclass, jstring path, jint socket, jint module,
+                                                   jint view_callback_socket) {
   Handle transport(socket);
   Handle library(module);
+  Handle callbacks(view_callback_socket);
   try {
     auto tasks = [] {
       std::lock_guard lock(worker_state);
@@ -140,9 +146,15 @@ Java_org_huxerui_lib_pluginkit_PluginKit_nativeOpen(JNIEnv* environment, jclass,
       return *worker_tasks;
     }();
     std::filesystem::path name(android::JavaStringToUtf8(environment, path));
-    std::thread([transport = std::move(transport), library = std::move(library), name = std::move(name), tasks] {
+    std::thread([transport = std::move(transport), library = std::move(library), callbacks = std::move(callbacks),
+                 name = std::move(name), tasks] {
       try {
-        worker_server::Server server(name, library.get());
+        const SocketStream view_callback_stream(callbacks.get());
+        worker_server::ViewCallbackChannel view_callbacks([&](const huxerui::pluginkit::detail::Frame& frame) {
+          WriteFrame([&](std::span<const std::byte> bytes) { view_callback_stream.Write(bytes); }, frame);
+          return ReadFrame([&](std::span<std::byte> bytes) { view_callback_stream.Read(bytes); });
+        }, [&](auto) { ::shutdown(callbacks.get(), SHUT_RDWR); });
+        worker_server::Server server(name, view_callbacks, library.get());
         const SocketStream stream(transport.get());
         auto read = [&stream](std::span<std::byte> bytes) { stream.Read(bytes); };
         auto write = [&stream](std::span<const std::byte> bytes) { stream.Write(bytes); };

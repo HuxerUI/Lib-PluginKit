@@ -124,6 +124,8 @@ struct Operation {
   bool async;
   bool is_const;
 
+  bool ReturnsView() const { return response.wire == "View"; }
+
   bool HasStreams() const {
     return std::ranges::any_of(parameters, [](const auto& p) { return p.kind == ParameterKind::Stream; });
   }
@@ -310,10 +312,21 @@ public:
       const bool async = task_result.kind != CXType_Invalid;
       if (receiver && !async) Reject(cursor, "An invocation callback operation must return Task");
       if (async) result = task_result;
-      Operation operation{name, clang_getCanonicalType(result).kind == CXType_Void ? Type{"void", "void"} : ReadType(result, cursor, 0),
+      const auto canonical_result = clang_getCanonicalType(result);
+      const bool view = canonical_result.kind == CXType_Record &&
+          QualifiedName(clang_getTypeDeclaration(canonical_result)) == "huxerui::View";
+      if (view && (async || receiver || clang_isConstQualifiedType(canonical_result) ||
+                   clang_isVolatileQualifiedType(canonical_result))) {
+        Reject(cursor, "Return View by value as a synchronous extension operation");
+      }
+      const auto response = view ? Type{"::huxerui::View", "View"} : canonical_result.kind == CXType_Void
+          ? Type{"void", "void"} : ReadType(result, cursor, 0);
+      Operation operation{name, response,
                           {}, async, clang_CXXMethod_isConst(cursor) != 0};
       for (int index = 0; index < count; ++index) {
-        operation.parameters.push_back(ReadParameter(clang_Cursor_getArgument(cursor, index), interface, async, receiver));
+        const auto argument = clang_Cursor_getArgument(cursor, index);
+        auto parameter = ReadParameter(argument, interface, async, receiver, view);
+        operation.parameters.push_back(std::move(parameter));
       }
       operations.push_back(std::move(operation));
     }
@@ -349,15 +362,15 @@ public:
   std::vector<Operation> operations;
 
 private:
-  Parameter ReadParameter(CXCursor argument, CXCursor interface, bool async, bool receiver) {
+  Parameter ReadParameter(CXCursor argument, CXCursor interface, bool async, bool receiver, bool view) {
     auto type = clang_getCursorType(argument);
     const auto canonical = clang_getCanonicalType(type);
     const auto stream = StreamType(type);
     if (!stream.empty()) {
       if (receiver) Reject(argument, "Invocation callbacks accept only ordinary values");
       if (clang_isConstQualifiedType(canonical) || clang_isVolatileQualifiedType(canonical) ||
-          stream.starts_with("Async") != async) {
-        Reject(argument, "Pass InputStream or OutputStream by value to synchronous methods and async streams to Task methods");
+          stream.starts_with("Async") != (async || view)) {
+        Reject(argument, "Pass ordinary streams by value to synchronous calls and async streams to Task or View operations");
       }
       return {ParameterKind::Stream, {stream, stream}, Name(argument), false, {}, {}};
     }
@@ -367,10 +380,10 @@ private:
       const auto declaration = clang_getTypeDeclaration(clang_getCanonicalType(callback));
       const auto file = SourceFile(declaration);
       const auto interface_file = SourceFile(interface);
-      if (receiver || !async || !file || !interface_file || clang_File_isEqual(file, interface_file) ||
+      if (receiver || (!async && !view) || !file || !interface_file || clang_File_isEqual(file, interface_file) ||
           !clang_isCursorDefinition(declaration) || !IsRemote(declaration) ||
           clang_isConstQualifiedType(callback) || clang_isVolatileQualifiedType(callback)) {
-        Reject(argument, "Use a by-value shared_ptr to an HPK_REMOTE callback from a separate header on a Task operation");
+        Reject(argument, "Use a by-value shared_ptr to an HPK_REMOTE callback from a separate header on a Task or View operation");
       }
       const Schema reflected(declaration, definitions_, true);
       const auto shape = reflected.Describe(reflected.interface_name, 1).dump();
@@ -537,27 +550,40 @@ std::string CaptureArguments(const Operation& operation, bool worker) {
 }
 
 void EmitOperationDocumentation(std::ostream& out, const Operation& operation, std::string_view action) {
-  out << "  /// @brief " << action << " " << operation.name << "()"
-      << (operation.async ? " when the Task runs.\n" : " synchronously.\n");
+  if (operation.ReturnsView()) {
+    out << "  /// @brief Obtains the view published by " << operation.name << "().\n";
+  } else {
+    out << "  /// @brief " << action << " " << operation.name << "()"
+        << (operation.async ? " when the Task runs.\n" : " synchronously.\n");
+  }
   for (std::size_t i = 0; i < operation.parameters.size(); ++i) {
     const auto& parameter = operation.parameters[i];
     out << "  /// @param " << ArgumentName(i) << " ";
     switch (parameter.kind) {
       case ParameterKind::Value:
-        out << (operation.async ? "Value owned by the returned Task.\n"
-                                 : parameter.reference ? "Value borrowed until the call returns.\n"
-                                                       : "Value passed to the implementation.\n");
+        if (operation.ReturnsView()) out << "Value supplied to the view factory.\n";
+        else out << (operation.async ? "Value owned by the returned Task.\n"
+                                      : parameter.reference ? "Value borrowed until the call returns.\n"
+                                                            : "Value passed to the implementation.\n");
         break;
       case ParameterKind::Stream:
-        out << (parameter.type.cpp.ends_with("InputStream") ? "Source granted for this invocation.\n"
-                                                           : "Destination to close before returning.\n");
+        if (operation.ReturnsView()) {
+          out << (parameter.type.cpp.ends_with("InputStream") ? "Source available to the mounted view.\n"
+                                                             : "Destination to close when the view finishes writing.\n");
+        } else {
+          out << (parameter.type.cpp.ends_with("InputStream") ? "Source granted for this invocation.\n"
+                                                             : "Destination to close before returning.\n");
+        }
         break;
       case ParameterKind::Receiver:
-        out << "Optional host object granted for this invocation.\n";
+        out << (operation.ReturnsView() ? "Optional host object available to the mounted view.\n"
+                                       : "Optional host object granted for this invocation.\n");
         break;
     }
   }
-  if (operation.async) {
+  if (operation.ReturnsView()) {
+    out << "  /// @return View to mount while the extension handle is alive.\n";
+  } else if (operation.async) {
     out << (operation.response.cpp == "void" ? "  /// @return Lazy Task that completes when the operation finishes.\n"
                                              : "  /// @return Lazy Task yielding the operation's result.\n");
   } else if (operation.response.cpp != "void") {
@@ -607,7 +633,9 @@ void EmitWriteArguments(std::ostream& out, const Operation& operation, std::stri
 void EmitReadArguments(std::ostream& out, const Operation& operation, std::string_view type) {
   out << "        detail::Reader reader(payload);\n"
       << "        reader.Record(" << operation.parameters.size() << ");\n";
-  if (operation.HasStreams()) out << "        const detail::WorkerStreams streams(invocation);\n";
+  if (operation.HasStreams()) {
+    out << "        const detail::WorkerStreams streams(" << (operation.ReturnsView() ? "endpoint" : "invocation") << ");\n";
+  }
   // Decode in declaration order before entering the C++ call, whose argument evaluation order can differ.
   for (std::size_t i = 0; i < operation.parameters.size(); ++i) {
     const auto& parameter = operation.parameters[i];
@@ -618,19 +646,20 @@ void EmitReadArguments(std::ostream& out, const Operation& operation, std::strin
         out << "detail::Codec<" << parameter.type.cpp << ", " << type << ">::Read(reader)";
         break;
       case ParameterKind::Stream: {
-        const auto prefix = operation.async ? "streams.Async" : "streams.";
+        const auto prefix = (operation.async || operation.ReturnsView()) ? "streams.Async" : "streams.";
         out << prefix << (parameter.type.cpp.ends_with("InputStream") ? "Input(" : "Output(") << read_slot << ")";
         break;
       }
       case ParameterKind::Receiver:
         out << "reader.TakeNull() ? nullptr : std::make_shared<Contract<" << parameter.type.cpp
-            << ">::Callback>(detail::HostEndpoint(invocation, " << read_slot << "))";
+            << ">::Callback>(detail::HostEndpoint(" << (operation.ReturnsView() ? "endpoint" : "invocation")
+            << ", " << read_slot << "))";
         break;
     }
     out << ";\n";
   }
   out << "        reader.Finish();\n";
-  if (operation.HasStreams() && !operation.async) {
+  if (operation.HasStreams() && !operation.async && !operation.ReturnsView()) {
     out << "        const detail::SynchronousStreamScope scope(streams.Owner());\n";
   }
 }
@@ -646,7 +675,7 @@ void EmitExtension(std::ostream& out, const Schema& schema, std::string_view typ
   out << "/// @brief Adapts the published interface to its installed execution mode.\n"
       << "///\n"
       << "/// Call through ExtensionHandle on the owning HuxerUI application thread. In-process calls use\n"
-      << "/// the native C++ implementation. Worker calls encode the arguments and result over IPC.\n"
+      << "/// the native C++ implementation. Worker calls use IPC.\n"
       << "/// @see PluginManager::CreateExtension()\n"
       << "class Contract<" << type << ">::Extension final : public " << type << " {\npublic:\n"
       << "  /// @brief Binds the interface adapter to the handle's invocation target.\n"
@@ -657,20 +686,48 @@ void EmitExtension(std::ostream& out, const Schema& schema, std::string_view typ
     const auto& result = operation.response.cpp;
     const auto grants = operation.HasGrants() ? "std::move(grants)" : "nullptr";
     EmitOperationDocumentation(out, operation, "Invokes the extension's");
-    out << "  /// @throws Error With Closed for a released or retired target, DeadlineExceeded if its time budget\n"
-        << "  /// expires, or PluginFailed if the implementation fails.\n"
-        << "  /// @throws Error With WorkerExited if the worker exits, Protocol for a malformed exchange, or\n"
-        << "  /// PayloadTooLarge if the encoded request or result exceeds a wire limit.\n";
+    if (operation.ReturnsView()) {
+      out << "  /// @note A worker view connects on mount and displays startup or disconnect errors in the view.\n"
+          << "  /// Remove an in-process view before releasing the handle or stopping its package.\n"
+          << "  /// @throws Error With Closed, Busy, DeadlineExceeded, or PluginFailed during in-process creation,\n"
+          << "  /// or PayloadTooLarge if the worker arguments exceed the wire limit.\n";
+    } else {
+      out << "  /// @throws Error With Closed for a released or retired target, DeadlineExceeded if its time budget\n"
+          << "  /// expires, or PluginFailed if the implementation fails.\n"
+          << "  /// @throws Error With WorkerExited if the worker exits, Protocol for a malformed exchange, or\n"
+          << "  /// PayloadTooLarge if the encoded request or result exceeds a wire limit.\n";
+    }
     if (operation.async) {
       out << "  /// @note Cancellation of an active worker exchange retires its generation. In-process\n"
           << "  /// cancellation requests cooperative stop. Invocation grants are revoked in either mode.\n";
-    } else {
+    } else if (!operation.ReturnsView()) {
       out << "  /// @throws Error With Busy if the plugin is handling another invocation, or CallbackUnavailable\n"
           << "  /// if a synchronous worker call attempts to call a host service.\n"
           << "  /// @note A synchronous worker call blocks until its reply or failure. The in-process time budget\n"
           << "  /// is checked at call boundaries.\n";
     }
     out << "  " << Signature(operation) << " {\n";
+    if (operation.ReturnsView()) {
+      out << "    if (target_->Mode() == ExecutionMode::InProcess) {\n"
+          << "      auto view = detail::InvokeLocalSync<::huxerui::View>(*target_, [&](void* object) {\n"
+          << "        return static_cast<" << type << "*>(object)->" << operation.name << "("
+          << Arguments(operation) << ");\n      });\n"
+          << "      return detail::BindLocalExtensionView(target_, std::move(view));\n    }\n";
+      if (operation.HasGrants()) {
+        out << "    std::vector<std::shared_ptr<void>> receivers;\n";
+        for (std::size_t parameter = 0; parameter < operation.parameters.size(); ++parameter) {
+          if (operation.parameters[parameter].kind == ParameterKind::Receiver) {
+            out << "    receivers.push_back(" << ArgumentName(parameter) << ");\n";
+          }
+        }
+        EmitGrants(out, operation);
+        if (operation.HasStreams()) out << "    receivers.push_back(grants);\n";
+      }
+      EmitWriteArguments(out, operation, type, "    ");
+      out << "    return detail::MakeRemoteExtensionView(target_, " << i + 1 << ", std::move(writer).Finish(), "
+          << grants << (operation.HasGrants() ? ", std::move(receivers)" : "") << ");\n  }\n\n";
+      continue;
+    }
     if (operation.HasGrants()) EmitGrants(out, operation);
     out << "    if (target_->Mode() == ExecutionMode::InProcess) {\n";
     const auto call = "static_cast<" + std::string(type) + "*>(object)->" + operation.name +
@@ -705,13 +762,13 @@ void EmitExtension(std::ostream& out, const Schema& schema, std::string_view typ
 }
 
 void EmitCallback(std::ostream& out, const Schema& schema, std::string_view type) {
-  out << "/// @brief Typed callback object for a single local or worker invocation.\n"
+  out << "/// @brief Typed callback object scoped to a plugin invocation or a mounted worker view.\n"
       << "///\n"
-      << "/// Await operations from the owning invocation or an awaited child Task. The adapter expires when\n"
-      << "/// the invocation finishes or is cancelled.\n"
+      << "/// Await operations from the owning invocation or an awaited child Task. For a worker view, use its\n"
+      << "/// composition task scope. Grants expire when the invocation ends or the view closes.\n"
       << "class Contract<" << type << ">::Callback final : public " << type << " {\npublic:\n"
-      << "  /// @brief Binds a worker callback to its invocation and parameter slot.\n"
-      << "  /// @param worker Host endpoint carrying the invocation identity and slot.\n"
+      << "  /// @brief Binds a worker callback to its scope and parameter slot.\n"
+      << "  /// @param worker Host endpoint for the owning invocation or mounted view.\n"
       << "  explicit Callback(detail::HostEndpoint worker) : worker_(worker) {}\n\n"
       << "  /// @brief Binds an in-process callback to its invocation and parameter slot.\n"
       << "  /// @param local Weak reference to the invocation that owns the host object.\n"
@@ -720,7 +777,7 @@ void EmitCallback(std::ostream& out, const Schema& schema, std::string_view type
   for (std::size_t i = 0; i < schema.operations.size(); ++i) {
     const auto& operation = schema.operations[i];
     EmitOperationDocumentation(out, operation, "Calls the host object's");
-    out << "  /// @throws Error With ReceiverClosed if the grant expired or the Task runs outside the owning invocation.\n"
+    out << "  /// @throws Error With ReceiverClosed or Closed if the callback's scope has expired.\n"
         << "  " << Signature(operation) << " {\n"
         << "    return detail::InvokeReceiver<" << operation.response.cpp << ", " << type << ">(local_, slot_, worker_, " << i + 1;
     EmitAsyncCallback(out, operation, type);
@@ -767,23 +824,26 @@ void EmitBinding(std::ostream& out, const Schema& schema, std::string_view id, s
       << "  static constexpr ContractInfo Info{\"" << id << "\", " << version << ", \"" << fingerprint << "\"};\n\n"
       << "  /// Generated implementation used by ExtensionHandle.\n"
       << "  class Extension;\n";
-  const auto host_service = std::ranges::none_of(schema.operations, &Operation::HasGrants);
+  const auto host_service = std::ranges::none_of(schema.operations, [](const auto& operation) {
+    return operation.HasGrants() || operation.ReturnsView();
+  });
   const auto receiver_contract = host_service && std::ranges::all_of(schema.operations, &Operation::async);
   if (host_service) {
     out << "  /// This interface can be registered as a host service.\n"
         << "  static constexpr bool HostService = true;\n";
   }
   if (receiver_contract) {
-    out << "  /// Generated implementation passed to a plugin as an invocation-scoped host object.\n"
+    out << "  /// Generated implementation of a host object granted to an invocation or a mounted worker view.\n"
         << "  class Callback;\n";
   }
   out << "\n"
-      << "  /// @brief Decodes the arguments and invokes the selected operation.\n"
-      << "  /// @param implementation Instance that implements the interface. Keep it alive until the Task completes.\n"
+      << "  /// @brief Invokes the selected operation or attaches its worker view factory.\n"
+      << "  /// @param implementation Instance that implements the interface. Keep it alive while the operation\n"
+      << "  /// or its mounted worker view is active.\n"
       << "  /// @param operation Operation number from the published contract.\n"
-      << "  /// @param payload Encoded argument list owned by the Task.\n"
-      << "  /// @param invocation Worker call identity used to bind the caller's callback and stream slots.\n"
-      << "  /// @return Lazy Task yielding the encoded result, or an empty buffer for a void result.\n"
+      << "  /// @param payload Encoded arguments or view bootstrap data owned by the Task.\n"
+      << "  /// @param invocation Worker call identity used to bind the caller's callback and stream grants.\n"
+      << "  /// @return Lazy Task yielding the encoded result. Void operations and view setup return an empty buffer.\n"
       << "  /// @throws Error With Protocol for an unknown operation or invalid payload, or PayloadTooLarge\n"
       << "  /// if a wire limit is exceeded. Failures from the implementation also propagate.\n"
       << "  static Task<Bytes> Dispatch(" << type << "& implementation, std::uint32_t operation, Bytes payload,\n"
@@ -792,6 +852,25 @@ void EmitBinding(std::ostream& out, const Schema& schema, std::string_view id, s
   for (std::size_t i = 0; i < schema.operations.size(); ++i) {
     const auto& operation = schema.operations[i];
     out << "      case " << i + 1 << ": {\n";
+    if (operation.ReturnsView()) {
+      out << "        detail::Reader registration(payload);\n"
+          << "        registration.Record(2);\n"
+          << "        const auto callback_scope = detail::Codec<std::uint32_t>::Read(registration);\n"
+          << "        const auto connection_data = registration.Blob();\n"
+          << "        registration.Finish();\n"
+          << "        detail::Reader connection(connection_data);\n"
+          << "        connection.Record(2);\n"
+          << "        auto address = connection.Text();\n"
+          << "        auto arguments = connection.Blob();\n"
+          << "        connection.Finish();\n"
+          << "        co_await detail::AttachRemoteExtensionView(invocation, callback_scope, std::move(address),\n"
+          << "            [&implementation, payload = std::move(arguments)]([[maybe_unused]] auto endpoint) {\n";
+      EmitReadArguments(out, operation, type);
+      out << "        return implementation." << operation.name << "(" << Arguments(operation) << ");\n"
+          << "            });\n"
+          << "        co_return Bytes{};\n      }\n";
+      continue;
+    }
     EmitReadArguments(out, operation, type);
     const bool returns_value = operation.response.cpp != "void";
     out << "        ";
@@ -812,8 +891,8 @@ void EmitBinding(std::ostream& out, const Schema& schema, std::string_view id, s
   if (host_service) {
     out << "/// @brief Calls a granted host service through its published C++ interface.\n"
         << "///\n"
-        << "/// Each method resolves the current plugin invocation and checks its service grant. Task methods\n"
-        << "/// work in both execution modes. Synchronous methods require a synchronous in-process call.\n"
+        << "/// Task methods resolve the current plugin invocation or mounted view and check the package's service grant.\n"
+        << "/// Synchronous methods require a synchronous in-process call.\n"
         << "/// @see GetService(), PluginManager::ProvideService()\n"
         << "template<>\nclass ServiceHandle<" << type << "> final : public " << type << " {\npublic:\n"
         << "  /// @brief Exposes the service methods for ordinary member access.\n"
@@ -823,11 +902,13 @@ void EmitBinding(std::ostream& out, const Schema& schema, std::string_view id, s
       const auto& operation = schema.operations[i];
       const auto& result = operation.response.cpp;
       EmitOperationDocumentation(out, operation, "Calls the host service's");
-      out << "  /// @throws Error With ServiceUnavailable outside a managed invocation, ServiceDenied without\n"
-          << "  /// a grant, or ContractMismatch for a different service contract.\n";
-      if (!operation.async) {
-        out << "  /// @throws Error With CallbackUnavailable if called from a managed plugin Task.\n";
+      if (operation.async) {
+        out << "  /// @throws Error With ServiceUnavailable outside a managed invocation or mounted view.\n";
+      } else {
+        out << "  /// @throws Error With ServiceUnavailable outside an invocation, or CallbackUnavailable if called\n"
+            << "  /// from a managed plugin Task.\n";
       }
+      out << "  /// @throws Error With ServiceDenied without a grant, or ContractMismatch for a different contract.\n";
       out << "  " << Signature(operation) << " {\n";
       if (operation.async) {
         out << "    return detail::InvokeService<" << result << ", " << type << ">(" << i + 1;
@@ -953,9 +1034,11 @@ void GenerateHeader(CXIndex index, const fs::path& header, const fs::path& relat
   FindWireDefinitions(cursor, definitions);
   std::set<std::string> receivers;
   std::ostringstream body;
+  bool has_views = false;
   auto contracts = Json::array();
   for (const auto interface : interfaces.definitions) {
     const Schema schema(interface, definitions);
+    has_views = has_views || std::ranges::any_of(schema.operations, &Operation::ReturnsView);
     const auto [id, version] = ContractIdentity(interface, schema.interface_name);
     auto manifest = schema.Describe(id, version);
     // Hash the wire schema before adding its publication metadata.
@@ -985,6 +1068,7 @@ void GenerateHeader(CXIndex index, const fs::path& header, const fs::path& relat
            << "/// @file\n/// @brief Generated bindings shared by the host and the plugin.\n"
            << "///\n/// Include this header in plugin code that implements or calls the published interfaces.\n\n"
            << "#include \"" << PathText(relative.filename()) << "\"\n#include <huxerui/pluginkit/detail/extension.h>\n";
+  if (has_views) bindings << "#include <huxerui/pluginkit/detail/remote_view.h>\n";
   for (const auto& receiver : receivers) bindings << "#include \"" << receiver << "\"\n";
   bindings << body.view();
 

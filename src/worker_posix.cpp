@@ -23,6 +23,7 @@ void Worker::StartReaper(pid_t child) {
 
 Worker::~Worker() {
   Stop();
+  if (view_callback_reader_.joinable()) view_callback_reader_.join();
   if (reaper_.joinable()) reaper_.join();
 }
 
@@ -41,6 +42,7 @@ void Worker::Stop() noexcept {
   request_ready_.notify_all();
   generation_stop_.request_stop();
   ::shutdown(socket_.get(), SHUT_RDWR);
+  ::shutdown(view_callback_socket_.get(), SHUT_RDWR);
   const auto pid = pid_.load();
   if (pid > 0) ::kill(-pid, SIGKILL);
 }
@@ -74,7 +76,20 @@ void Worker::Reap(pid_t child) noexcept {
   run_->WorkerExited(exit_code, signal);
   exited_.notify_all();
   ::shutdown(socket_.get(), SHUT_RDWR);
+  ::shutdown(view_callback_socket_.get(), SHUT_RDWR);
 }
+
+Frame Worker::ReadViewCallback() {
+  const SocketStream stream(view_callback_socket_.get());
+  return ReadFrame([&](std::span<std::byte> bytes) { stream.Read(bytes); });
+}
+
+void Worker::WriteViewCallbackReply(const Frame& frame) {
+  const SocketStream stream(view_callback_socket_.get());
+  WriteFrame([&](std::span<const std::byte> bytes) { stream.Write(bytes); }, frame);
+}
+
+void Worker::CloseViewCallbackChannel() noexcept { ::shutdown(view_callback_socket_.get(), SHUT_RDWR); }
 
 Frame Worker::Exchange(const Frame& request, Deadline deadline, std::stop_token stop,
                         const std::shared_ptr<CallGrants>& grants) {

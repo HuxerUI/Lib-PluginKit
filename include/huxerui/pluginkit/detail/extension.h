@@ -59,6 +59,30 @@ struct LocalInvocation : std::enable_shared_from_this<LocalInvocation> {
   void (*leave_callback)(void*) = nullptr;
 };
 
+/// View mount tracked by its extension target so releasing the handle can close it.
+class MountedExtensionView {
+public:
+  virtual ~MountedExtensionView() = default;
+  virtual void Close() noexcept = 0;
+};
+
+/// Owns the callback grants and cancellation signal for a single worker view mount.
+struct ViewCallbackGrants {
+  explicit ViewCallbackGrants(std::shared_ptr<CallGrants> grants)
+      : grants(grants ? grants->CopyForMount() : nullptr) {}
+
+  ~ViewCallbackGrants() { Close(); }
+
+  /// Revokes access and wakes a host callback waiting on this mount.
+  void Close() noexcept {
+    if (grants) grants->Revoke();
+    stop.request_stop();
+  }
+
+  const std::shared_ptr<CallGrants> grants;
+  std::stop_source stop;
+};
+
 class ExtensionTarget {
 public:
   using LocalWork = std::function<Task<void>(void*, std::shared_ptr<LocalInvocation>)>;
@@ -71,6 +95,29 @@ public:
   virtual Task<void> CallLocal(LocalWork work, std::shared_ptr<CallGrants> grants);
   virtual Bytes CallWorkerSync(std::uint32_t operation, Bytes request, std::shared_ptr<CallGrants> grants);
   virtual Task<Bytes> CallWorker(std::uint32_t operation, Bytes request, std::shared_ptr<CallGrants> grants);
+
+  /// Registers grants for this mount and attaches the worker's render connection through the command channel.
+  virtual Task<Bytes> OpenWorkerView(std::uint32_t operation, Bytes request, std::shared_ptr<ViewCallbackGrants> view_grants);
+
+  /// Dispatches an approved service from a mounted in-process view on the application thread.
+  virtual Task<Bytes> CallViewService(ContractInfo, std::uint32_t, Bytes);
+
+  /// Records a weak reference while the composition owns the mount.
+  void MountView(const std::shared_ptr<MountedExtensionView>& view) {
+    std::erase_if(views_, [](const auto& item) { return item.expired(); });
+    views_.push_back(view);
+  }
+
+protected:
+  void CloseViews() noexcept {
+    auto views = std::exchange(views_, {});
+    for (const auto& entry : views) {
+      if (auto view = entry.lock()) view->Close();
+    }
+  }
+
+private:
+  std::vector<std::weak_ptr<MountedExtensionView>> views_;
 };
 
 class CallbackScope {
@@ -190,6 +237,10 @@ Task<Result> InvokeReceiver(std::weak_ptr<LocalInvocation> local, std::uint32_t 
 
 template<class Result, class Interface, class Method, class... Args>
 Task<Result> InvokeService(std::uint32_t operation, Method method, Args... args) {
+  if (auto view = CurrentViewEndpoint()) {
+    auto result = co_await view->Call(0, Contract<Interface>::Info, operation, EncodeArguments<Interface>(args...));
+    co_return DecodeResult<Result, Interface>(result);
+  }
   const auto& invocation = FindInvocation(co_await CurrentTaskExecution{});
   auto service = ResolveService<Interface>(invocation);
   if (service.worker) {
