@@ -181,9 +181,27 @@ add_library(ascii_formatter SHARED ascii_formatter.cpp)
 hpk_add_plugin(ascii_formatter MANIFEST plugin.json.in)
 ```
 
+### Use the prebuilt host tool
+
+A PluginKit checkout can include `prebuilt/hpk/<host>/hpk` (`hpk.exe` on Windows). Use the binary for the machine that runs the tool, including when cross-compiling plugins. The matrix covers Windows x86_64 MSVC, macOS arm64 and x86_64, and Linux x86_64 and aarch64.
+
+CMake uses the matching binary when its source fingerprint matches the checkout. Set `HPK_HOST_TOOL` as a CMake cache variable or environment variable to select another executable. Without a matching prebuilt tool, the project builds one from source. Set `HPK_USE_PREBUILT_HOST_TOOL=OFF` to exercise the source build. For command-line use, add the matching prebuilt directory to `PATH` or call the executable by path.
+
+The prebuilt tool links the HuxerUI code it uses statically. Its `gen` and `abi` commands load libclang and its resource headers from the installed LLVM toolchain. Install LLVM 18 or newer with the libclang development package and add its `bin` to `PATH`, or set `HPK_LLVM_ROOT` to the installation directory. `pack` and `bundle` run without loading LLVM. Linux runners need the SDK's desktop runtime dependencies, including GTK 4, libsoup, and OpenSSL. The worker and target ABI stamp continue to build with the host's configured HuxerUI SDK.
+
+The [prebuilt workflow](.github/workflows/prebuilt-hpk.yml) builds and verifies the tools on all five native runners when their inputs change. After a successful default-branch build it commits the raw executables and fingerprints under `prebuilt/hpk/`. The workflow uses an SDK version and checksum for each host from the [HuxerUI SDK release](https://github.com/HuxerUI/HuxerUI/releases/tag/v0.5.5). Updating the checked-in tools requires the workflow token to have write access to the default branch.
+
+To build and stage a prebuilt tool on its native architecture, set `HUXERUI_HOME` to an SDK with its static component and run:
+
+```sh
+cmake -S . -B build/hpk -DHPK_BUILD_PREBUILT=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/hpk --config Release --target hpk
+cmake --install build/hpk --config Release --component hpk --prefix stage/hpk
+```
+
 ### Build the plugin directory
 
-Use `hpk pack` in a HuxerUI CMake project with the CLI platform files. Set `FORMATTER_SDK` to the absolute path of the published SDK in the example above. Build the `hpk` target from PluginKit and make it and `huxerui` available on `PATH`. Set `HPK_BUILD_GENERATOR=OFF` for a packaging-only build of `hpk`. On Windows, keep the DLLs staged beside `hpk.exe` with it.
+Use `hpk pack` in a HuxerUI CMake project with the CLI platform files. Set `FORMATTER_SDK` to the absolute path of the published SDK in the example above. Add the matching prebuilt directory and `huxerui` to `PATH`, or build the `hpk` target from source. Set `HPK_ARCHIVE_SOURCE_DIR` to use a local Lib-Archive checkout that provides `ExtractEntries()`. Set `HPK_BUILD_GENERATOR=OFF` for a packaging-only build of `hpk`. On Windows, keep the HuxerUI DLL beside a source-built `hpk.exe` that uses the shared SDK.
 
 ```sh
 hpk pack linux
@@ -192,7 +210,7 @@ hpk pack windows --abi x86_64 --target ascii_formatter
 
 `hpk pack` calls `huxerui build` with the platform and build options you pass. It defaults to `--config release`. It scans the current build's package targets under `.huxerui/build/home-*/<platform-and-abi>/<build-configuration>/packages/<target>/<configuration>`. When the build produces several packages, use `--target` with the name passed to `hpk_add_plugin()`. Build one platform and ABI per package.
 
-On success the last line of output is a JSON object with the absolute `path`, CMake `target`, package `id`, `version`, and SHA-256 `digest`. The tool uses `PluginManager::InspectPackage()` to validate the chosen directory and compute the approval digest. It covers the manifest, the plugin library, and the contents and paths under `resources/`. Finish any signing that modifies the library before computing the digest.
+On success the last line of output is a JSON object with the absolute `path`, CMake `target`, package `id`, `version`, and SHA-256 `digest`. The tool validates the chosen directory and computes the same payload digest as `InspectPackage()`. It covers the manifest, the plugin library, and the contents and paths under `resources/`. Finish any signing that modifies the library before computing the digest.
 
 For a standalone CMake build, build the package target directly.
 
@@ -201,11 +219,117 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFORMATTER_SDK="<publis
 cmake --build build --target ascii_formatter-package
 ```
 
-The standalone build stages `build/packages/ascii_formatter/Release`. The host accepts that directory or the directory reported by `hpk pack`. It contains `plugin.json`, the library named for the target, and `resources/` when declared. Archive creation and extraction are separate steps.
+The standalone build stages `build/packages/ascii_formatter/Release`. The host accepts that directory or the directory reported by `hpk pack`. It contains `plugin.json`, the library named for the target, and `resources/` when declared.
 
 Use `HPK_EXPORT_PLUGIN(OnActivate, OnDeactivate, ...)` with hooks of signature `void(const PluginContext&)` when the package needs activation or teardown work. Use `nullptr` for an omitted hook. An activation calls `OnActivate` once, then shares one context across its factories, instances, and `OnDeactivate`. Desktop worker mode uses one process per active package. Android assigns packages to its Service process pool. On orderly teardown, PluginKit destroys the instances before calling `OnDeactivate`.
 
 The [standalone CSV plugin](examples/csv_import/plugin/CMakeLists.txt) publishes several factories and packages compiled HuxerUI resources.
+
+### Bundle several targets
+
+Collect the directories produced by `hpk pack` or bundles for the same plugin ID and release, including artifacts from other build machines. Pass individual package directories, parent directories containing packages, and bundle files in any combination.
+
+```sh
+hpk bundle artifacts/warm
+hpk bundle artifacts/warm --output dist/warm-tone.effect --platform windows,android
+hpk bundle artifacts/warm --package-target android-arm64-v8a,macos-arm64
+hpk bundle windows.hpk macos.hpk artifacts/android-arm64-v8a --output dist/warm-tone.hpk
+```
+
+With no filter, `--platform all` includes every target present in the inputs. A platform list includes all supplied ABIs for those platforms. Use `--package-target` instead to select exact values from the manifests. A requested platform or target must exist in the inputs. Each selected target must be unique and carry the same plugin ID and version. For each input bundle, `hpk` checks the payload digest, target, and identity of every selected entry against its index. The output is a new bundle containing the combined index and selected payloads. The publisher adds any supporting files and signs the final bundle. The default output is `<id>-<version>.hpk` in the current directory. `--output` accepts any suffix and preserves an existing file.
+
+The output is ZIP with a root `bundle.json`. Its version 1 fields are `schema_version`, `id`, `version`, and `targets`. The `targets` object maps each manifest target to the SHA-256 digest of its directory package, stored under `targets/<target>/`. During inspection and installation, PluginKit matches the running process ABI and extracts only the corresponding target. The index is limited to 64 KiB, the archive to 8 GiB and 100,000 entries, and the selected output to 1 GiB.
+
+### Build a release bundle in CI
+
+This GitHub Actions workflow uses the `ascii_formatter` target from the example above. It assumes the repository root is a HuxerUI project with the CLI platform files. Each self-hosted build runner needs `hpk`, `huxerui`, and Python on `PATH`, its platform toolchain, and the corresponding published `FORMATTER_SDK`. The Android runner also needs the Android SDK and NDK, and the project must have the Android integration below. The release runner only needs its local `hpk` and its runtime libraries. A standalone build of that tool can use `HPK_BUILD_GENERATOR=OFF`. [Self-hosted runner labels](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/use-in-a-workflow#using-default-labels-to-route-jobs)
+
+Save the workflow as `.github/workflows/plugin-bundle.yml` in the plugin repository. Each build job reads the package directory from the final JSON line of `hpk pack` and uploads it separately. The release job waits for the matrix, downloads the target directories, and uploads the combined `ascii-formatter.hpk` as the release artifact. [Upload artifacts](https://github.com/actions/upload-artifact#upload-an-entire-directory) · [Download artifacts](https://github.com/actions/download-artifact#download-all-artifacts)
+
+```yaml
+name: Plugin bundle
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  pack:
+    strategy:
+      matrix:
+        include:
+          - runner: [self-hosted, windows, x64]
+            platform: windows
+            abi: x86_64
+          - runner: [self-hosted, macOS, ARM64]
+            platform: macos
+            abi: arm64
+          - runner: [self-hosted, linux, x64]
+            platform: linux
+            abi: x86_64
+          - runner: [self-hosted, linux, x64]
+            platform: android
+            abi: arm64-v8a
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build target package
+        id: pack
+        shell: python
+        env:
+          PACKAGE_PLATFORM: ${{ matrix.platform }}
+          PACKAGE_ABI: ${{ matrix.abi }}
+        run: |
+          import json
+          import os
+          import subprocess
+          import sys
+
+          pack = subprocess.run(
+              ["hpk", "pack", os.environ["PACKAGE_PLATFORM"],
+               "--abi", os.environ["PACKAGE_ABI"], "--config", "release",
+               "--target", "ascii_formatter"],
+              stdout=subprocess.PIPE,
+          )
+          sys.stdout.buffer.write(pack.stdout)
+          pack.check_returncode()
+          package = json.loads(pack.stdout.splitlines()[-1])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"directory={package['path']}", file=output)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.platform }}-${{ matrix.abi }}
+          path: ${{ steps.pack.outputs.directory }}
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: pack
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          path: ${{ runner.temp }}/plugin-package-inputs
+          merge-multiple: false
+
+      - name: Combine target packages
+        run: >
+          hpk bundle "$RUNNER_TEMP/plugin-package-inputs"
+          --output "$RUNNER_TEMP/plugin-release/ascii-formatter.hpk"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ascii-formatter-bundle
+          path: ${{ runner.temp }}/plugin-release/ascii-formatter.hpk
+          if-no-files-found: error
+          overwrite: true
+```
+
+The separate download directories keep each target's `plugin.json`, library, and resources together. If your build jobs already produce individual bundles, upload those files and pass their downloaded paths to the same `hpk bundle` command. Apply any publisher signing to the combined bundle before uploading it.
 
 ## Android integration
 
@@ -233,13 +357,13 @@ The library declares four private Services with separate process names. Processe
 
 Cancellation revokes the call's grants and drains the reply within the remaining deadline, bounded by a five-second cancellation budget. A process is terminated if the exchange cannot finish safely. A package upgrade drains that package and loads its new version from a separate installed path; other packages can retain the worker. In-process upgrades still require a host process restart. Uninstall retains data unless the host explicitly requests deletion.
 
-The app owns source selection, copying, and archive extraction. Import into an app-private local staging directory, inspect the package, obtain digest and service-grant approval, then call `InstallPackage`. The installed host APK does not need to contain plugin code. HuxerUI resource directories and settings use the same APIs as desktop packages.
+The app owns source selection and imports provider-backed files or directories to a local path. PluginKit reads the ZIP bundle and extracts the applicable target. Inspect the package, obtain approval for the snapshot and services, then await `InstallPackage()`. The installed host APK does not need to contain plugin code. HuxerUI resource directories and settings use the same APIs as desktop packages.
 
-Android SDK generation runs a native `hpk` built automatically in PluginKit's build cache with the existing SDK CLI. Target Clang options come from the NDK, and `hpk abi` evaluates the target ABI without executing Android binaries. Publishing Android headers still needs this ABI tool when `HPK_BUILD_GENERATOR=OFF`. Set `HPK_HOST_TOOL` to an existing native `hpk` executable when a build environment supplies one. Android builds require API 23 or later and a matching NDK/SDK ABI.
+Android SDK generation uses the native prebuilt `hpk` or the override, with a source-build fallback in PluginKit's host tool cache. Target Clang options come from the NDK, and `hpk abi` evaluates the target ABI without executing Android binaries. Publishing Android headers still needs this ABI tool when `HPK_BUILD_GENERATOR=OFF`. Set `HPK_HOST_TOOL` to an existing native `hpk` executable when a build environment supplies one. Android builds require API 23 or later and a matching NDK/SDK ABI.
 
 ## Install and call from the host
 
-Create one `PluginManager` per writable profile on the owning HuxerUI application thread. Supply `RuntimeDesc::Executable(worker_executable)` on desktop, `RuntimeDesc::Android()` on Android, or `std::nullopt` for in-process-only use. Register the extension points and host services on each startup, then await `ApplyPendingChanges()` before using installed plugins. Each result reports any error applying a staged upgrade.
+Create one `PluginManager` per writable profile on the owning HuxerUI application thread. Supply `RuntimeDesc::Executable(worker_executable)` on desktop, `RuntimeDesc::Android()` on Android, or `std::nullopt` for in-process-only use. Register the extension points, host services, and any package verifier on each startup, then await `ApplyPendingChanges()` before using installed plugins. Each result reports any error applying a staged upgrade.
 
 ```cpp
 #include "text_formatter.host.h"
@@ -272,17 +396,35 @@ hpk::PluginManager plugins(profile_directory, hpk::RuntimeDesc::Executable(worke
 co_await InitializePlugins(plugins);
 ```
 
-For a new installation, show the inspected package identity and digest to the host's approval flow. Pass the approved digest, execution mode, and service grant list to `InstallPackage()`.
+Pass a local `File` for either a directory or a bundle. Inspect it before asking the user to approve the exact snapshot, execution mode, and service grants.
 
 ```cpp
-const auto package = hpk::PluginManager::InspectPackage(package_directory);
-// Present package.id, package.version, and package.digest for approval.
-plugins.InstallPackage(package_directory, approved_digest, {
-    .mode = hpk::ExecutionMode::WorkerProcess,
-    .services = {},
-});
-auto formatted = co_await FormatText(plugins, "Hello");
+const auto inspected = co_await plugins.InspectPackage(package_file);
+// Present inspected.package, inspected.target, and the approval digests to the user.
+if (inspected.approval) {
+    co_await plugins.InstallPackage(package_file, *inspected.approval, {
+        .mode = hpk::ExecutionMode::WorkerProcess,
+        .services = {},
+    });
+    auto formatted = co_await FormatText(plugins, "Hello");
+}
 ```
+
+A directory approval binds the payload digest. A bundle approval also binds the SHA-256 of the final ZIP bytes. Source changes require another inspection and approval. The profile installs the selected payload with its resources and uses the payload digest for later lifecycle operations.
+
+### Verify package trust
+
+Hosts that check publisher signatures or maintain an allowlist can register one policy with `SetPackageVerifier()`. Use the application's verifier in place of `VerifyPublisher` in this example.
+
+```cpp
+plugins.SetPackageVerifier([](const hpk::PackageVerificationSource& source) {
+    return VerifyPublisher(source.package, source.directory, source.bundle);
+});
+```
+
+`directory` is a read-only snapshot of the selected payload. `bundle` is the exact local ZIP snapshot for bundle sources. The callback runs on a background thread and can overlap with other calls. Use the paths only during the callback. Return a decision and an optional message for the host UI. A rejected inspection returns its decision without an approval. Installation and both kinds of upgrade run the verifier again and report rejection as `PackageRejected`.
+
+The publisher owns signing, signature filenames, and where verification data is stored. For example, a publisher can sign the exact `bundle.json` bytes after bundling and add the signature as a separate ZIP entry. The host reads and validates it using its own policy. PluginKit checks the selected payload against the index. Approve the bundle after any publisher changes because the approval covers the final ZIP bytes.
 
 The profile stores the approved package, grants, enablement, and settings. Open the same profile on subsequent launches to reuse them. Use `ExecutionMode::InProcess` to approve the formatter for in-process use. The `FormatText` call is the same in both modes.
 
@@ -357,7 +499,7 @@ hpk::InstallOptions options{
     .mode = hpk::ExecutionMode::WorkerProcess,
     .services = {std::string(hpk::Contract<csv_import::ImportStatus>::Info.id)},
 };
-plugins.InstallPackage(package_directory, approved_digest, std::move(options));
+co_await plugins.InstallPackage(package_file, *inspected.approval, std::move(options));
 ```
 
 Within a managed plugin call, `GetService<T>()` returns a handle synchronously. The method call checks the current invocation and the package's grant. Task service methods work in both execution modes. Synchronous service methods are available within synchronous managed in-process calls. An SDK can wrap a service in an ordinary function so the plugin calls `co_await SetImportedRows(rows)`. [CSV service interface](examples/preview/sdk/services/import_status.h), [CSV SDK helper](examples/preview/sdk/csv_sdk.h)
@@ -416,10 +558,10 @@ The plugin reads effective values with `PluginContext::Settings()`, including de
 | Operation | Behavior |
 | --- | --- |
 | `SetEnabled(id, enabled)` | Persists enablement for the whole package. Disabling closes existing handles and retires the active generation. |
-| `UpgradePackage(directory, approval)` | Approves a different release of the same plugin ID. Pass the installed digest, the inspected replacement digest, and the full service grant list. Worker upgrades can apply in the current session. In-process upgrades return `RestartRequired` and are applied by `ApplyPendingChanges()` in a new host process. |
+| `UpgradePackage(source, approval)` | Approves a different release of the same plugin ID. Pass the installed digest, the replacement's `PackageApproval`, and the full service grant list. Worker upgrades can apply in the current session. In-process upgrades return `RestartRequired` and are applied by `ApplyPendingChanges()` in a new host process. |
 | `UninstallPackage(id, digest)` | Removes the catalog entry, grants, and package. The default keeps data and saved settings for a later installation. Pass `PluginDataPolicy::Delete` to delete them. `CleanupPending` means the profile committed and a later opening will retry file cleanup. |
 
-An enabled upgrade validates the new activation and all factories on a copy of plugin data. Perform any plugin data migration in `OnActivate` and make it safe to run on later activations. The commit selects the package, grants, data, and settings together. If validation fails or is interrupted, the profile reopens the previous committed release. An in-process validation failure after mapping the candidate can require another host restart to load that release. After a successful upgrade, refresh candidates and create new handles.
+For a restart upgrade, PluginKit retains the approved ZIP until the new host process can apply the current verifier policy to it. An enabled upgrade validates the new activation and all factories on a copy of plugin data. Perform any plugin data migration in `OnActivate` and make it safe to run on later activations. The commit selects the package, grants, data, and settings together. If validation fails or is interrupted, the profile reopens the previous committed release. An in-process validation failure after mapping the candidate can require another host restart to load that release. After a successful upgrade, refresh candidates and create new handles.
 
 Upgrades and reinstalls keep explicit settings whose keys and types still match and whose values pass the new constraints. Other settings take their new defaults. A disabled package stays disabled through upgrade.
 
@@ -441,7 +583,7 @@ cmake -S examples/photo_filters/plugin -B build/photo-plugins -G Ninja \
 cmake --build build/photo-plugins
 ```
 
-Launch the preview executable with no arguments, or open the preview APK on Android. Click **Install effect** and choose `build/photo-plugins/packages/warm/Release` or `build/photo-plugins/packages/mono/Release`. The approval shows the package digest. For Warm Tone, choose **Run in worker** to try a remotely rendered panel or **Run in app** to mount it in the host process. **Open photo** accepts a JPEG or PNG.
+Launch the preview executable with no arguments, or open the preview APK on Android. Use **Install folder** to open `build/photo-plugins/packages/warm/Release` or `build/photo-plugins/packages/mono/Release`. Use **Install bundle** to select a file produced by `hpk bundle`. The approval shows the selected target and the digest to approve. For Warm Tone, choose **Run in worker** to try a remotely rendered panel or **Run in app** to mount it in the host process. **Open photo** accepts a JPEG or PNG.
 
 Warm Tone supplies its own slider and presets through the panel contract. Its controls share the studio's Material theme. Select **Soft · 35%** to exercise a retained callback object or **Golden · 80%** to exercise the approved studio service. **Apply** uses the last strength reported by the panel. **Remove effect** removes the panel from the view tree and releases its extension handle through the composition lifecycle. Black & White uses the studio's strength slider in either mode. [Panel contract](examples/preview/sdk/photo/effect_panel.h) · [Studio theme](examples/preview/sdk/photo/studio_theme.h)
 
@@ -537,7 +679,7 @@ python3 examples/csv_import/verify.py "$csv_host" \
 
 In PowerShell, use `python` and `$CsvHost`, with backticks for line continuation or the arguments on one line. The suite covers both modes, localized settings, callbacks, streaming inputs and outputs larger than 8 MiB, upgrade recovery, and reopening an existing profile. [Verification script](examples/csv_import/verify.py)
 
-Append `--hpk <path-to-hpk>` to also build the CSV sources through `hpk pack`. Keep the same HuxerUI CLI and SDK available to the verification process. This checks target selection, stale build directories, resource validation, and installation with the reported digest.
+Append `--hpk <path-to-hpk>` to also build the CSV sources through `hpk pack` and exercise bundle selection, approval, verification, and upgrades. Keep the same HuxerUI CLI and SDK available to the verification process. This checks target selection, stale build directories, resource validation, and installation with the reported digest.
 
 Use `huxerui package windows --abi x86_64 --config release` to build the Windows installer with the worker beside the preview executable. Use `huxerui package macos --config release` to package the macOS application with its helper.
 

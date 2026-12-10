@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
+import zipfile
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,7 +21,7 @@ def command_line(command):
     return " ".join(f'"{arg}"' for arg in command) + "\n"
 
 
-def run(host, profile, *args, commands=None):
+def run(host, profile, *args, commands=None, env=None):
     script = None
     if commands is not None:
         script = "".join(map(command_line, commands))
@@ -29,6 +31,7 @@ def run(host, profile, *args, commands=None):
         capture_output=True,
         encoding="utf-8",
         timeout=30,
+        env=env,
     )
     replies = [json.loads(line) for line in process.stdout.splitlines()]
     if commands is not None:
@@ -46,6 +49,10 @@ def verify_sdk(sdk):
     expected = {
         "csv_contract": "csv_import::TableImporter",
         "exporters/export_contract": "csv_import::TableExporter",
+        "photo/effect_panel": "photo_studio::EffectPanel",
+        "photo/filter_progress": "photo_studio::FilterProgress",
+        "photo/image_filter": "photo_studio::ImageFilter",
+        "photo/panel_feedback": "photo_studio::PanelFeedback",
         "receivers/import_progress": "csv_import::ImportProgress",
         "services/import_status": "csv_import::ImportStatus",
     }
@@ -154,6 +161,162 @@ def verify_pack(host, hpk, scratch):
 
 def plugin(listing, plugin_id):
     return next(item for item in listing["plugins"] if item["id"] == plugin_id)
+
+
+def verify_bundle(host, hpk, package, faults, replacement, scratch):
+    scratch.mkdir()
+    target = json.loads((package / "plugin.json").read_text(encoding="utf-8"))["target"]
+    other = "android-arm64-v8a"
+    foreign = scratch / "other ABI"
+    shutil.copytree(package, foreign)
+    manifest = foreign / "plugin.json"
+    values = json.loads(manifest.read_text(encoding="utf-8"))
+    values["target"] = other
+    manifest.write_text(json.dumps(values), encoding="utf-8")
+    module = next(path for path in foreign.iterdir() if path.suffix in (".dll", ".so", ".dylib"))
+    if module.name != "plugin.so":
+        module.rename(foreign / "plugin.so")
+
+    def bundle(output, *inputs, selection=(), error=None):
+        result = subprocess.run([str(hpk), "bundle", *map(str, inputs), "--output", str(output), *selection],
+                                capture_output=True, encoding="utf-8", timeout=30)
+        if error:
+            assert result.returncode != 0 and error in result.stderr, result
+            return
+        assert result.returncode == 0, result
+        return json.loads(result.stdout)
+
+    source = scratch / "combined.effect"
+    info = bundle(source, package, foreign)
+    assert set(info["targets"]) == {target, other}, info
+    filtered = scratch / "foreign.hpk"
+    assert set(bundle(filtered, package, foreign, selection=("--package-target", other))["targets"]) == {other}
+    native = scratch / "platform.hpk"
+    assert set(bundle(native, package, foreign, selection=("--platform", target.split("-")[0]))["targets"]) == {target}
+    bundle(native, package, error="already exists")
+    bundle(scratch / "missing.hpk", package, selection=("--package-target", other), error=other)
+    duplicate_target = scratch / "duplicate target"
+    shutil.copytree(package, duplicate_target)
+    bundle(scratch / "duplicate.hpk", package, duplicate_target, error="Several inputs declare target")
+    with zipfile.ZipFile(filtered, "a") as archive:
+        archive.writestr("publisher-proof", b"belongs to the input bundle")
+    merged = scratch / "merged.effect"
+    assert bundle(merged, native, filtered)["targets"] == info["targets"]
+    mixed = scratch / "mixed.effect"
+    assert bundle(mixed, package, filtered)["targets"] == info["targets"]
+    rebundled = scratch / "rebundled.effect"
+    assert bundle(rebundled, merged)["targets"] == info["targets"]
+    selected = scratch / "selected.effect"
+    assert bundle(selected, merged, package, selection=("--platform", "android"))["targets"] == {
+        other: info["targets"][other],
+    }
+    with zipfile.ZipFile(merged) as archive:
+        assert "publisher-proof" not in archive.namelist()
+
+    duplicate = scratch / "duplicate archive target.hpk"
+    bundle(duplicate, merged, package, error="Several inputs declare target")
+    assert not duplicate.exists()
+    mismatch = scratch / "mismatched plugin.hpk"
+    bundle(mismatch, filtered, replacement, error="same plugin ID and version")
+    assert not mismatch.exists()
+
+    tampered = scratch / "tampered foreign bundle.zip"
+    with zipfile.ZipFile(filtered) as original, zipfile.ZipFile(tampered, "w") as changed:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == "bundle.json":
+                index = json.loads(data)
+                index["targets"][other] = "0" * 64
+                data = json.dumps(index).encode()
+            changed.writestr(name, data)
+    rejected_merge = scratch / "rejected merge.hpk"
+    bundle(rejected_merge, native, tampered, error=f"The payload for {other} does not match bundle.json")
+    assert not rejected_merge.exists() and not list(scratch.glob(".hpk-bundle-*"))
+
+    profile = scratch / "profile"
+    missing = run(host, profile, "inspect", filtered)
+    check_error(missing, "invalid_package")
+    assert other in str(missing) and target in str(missing), missing
+
+    preview = run(host, profile, "inspect", source)
+    merged_preview = run(host, profile, "inspect", rebundled)
+    assert merged_preview["digest"] == preview["digest"] and merged_preview["bundle_targets"] == preview["bundle_targets"]
+    approval = preview["approval"]
+    payload_digest = preview["digest"]
+    assert approval == f"{payload_digest}:{hashlib.sha256(source.read_bytes()).hexdigest()}", preview
+    assert preview["target"] == target and set(preview["bundle_targets"]) == {target, other}, preview
+    assert payload_digest == run(host, profile, "inspect", package)["digest"]
+    with zipfile.ZipFile(source) as archive:
+        assert json.loads(archive.read("bundle.json"))["targets"] == info["targets"]
+    trusted = scratch / "host-trusted-file"
+    shutil.copyfile(source, trusted)
+    env = {**os.environ, "HPK_CSV_TRUSTED_BUNDLE": str(trusted)}
+    approved = run(host, profile, "inspect", source, env=env)
+    assert approved["verification"]["accepted"] and approved["approval"] == approval, approved
+
+    # Extra publisher-owned files affect the ZIP approval, independent of the selected payload.
+    with zipfile.ZipFile(source, "a") as archive:
+        archive.writestr("publisher-proof", b"changed since approval")
+    check_error(run(host, profile, "install", source, approval, "worker_process"), "approval_mismatch")
+    untrusted = run(host, profile, "inspect", source, env=env)
+    assert not untrusted["verification"]["accepted"] and untrusted["approval"] is None, untrusted
+    changed = run(host, profile, "inspect", source)
+    check_error(run(host, profile, "install", source, changed["approval"], "worker_process", env=env),
+                "package_rejected")
+    assert run(host, profile, "install", trusted, approval, "worker_process", env=env)["ok"]
+    stored = profile / "packages" / payload_digest
+    assert (stored / "plugin.json").exists() and not (stored / "targets").exists()
+    assert not (stored / "publisher-proof").exists()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with zipfile.ZipFile(source, "a") as archive:
+            archive.writestr(f"targets/{target}/plugin.json", b"duplicate")
+    check_error(run(host, profile, "inspect", source), "invalid_package")
+    assert not list(profile.glob("incoming-*"))
+
+    # The output limit applies across all entries under the selected target.
+    large = scratch / "oversized.hpk"
+    shutil.copyfile(trusted, large)
+    with zipfile.ZipFile(large, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+        with archive.open(f"targets/{target}/resources/too-large", "w", force_zip64=True) as entry:
+            chunk = bytes(4 * 1024 * 1024)
+            for _ in range(256):
+                entry.write(chunk)
+    check_error(run(host, profile, "inspect", large), "payload_too_large")
+    assert not list(profile.glob("incoming-*"))
+
+    candidate = scratch / "candidate.hpk"
+    bundle(candidate, replacement)
+    upgrade_profile = scratch / "worker profile"
+    old = run(host, upgrade_profile, "inspect", faults)
+    new = run(host, upgrade_profile, "inspect", candidate)
+    sample = scratch / "verify.csv"
+    sample.write_bytes(b"item,price\nbook,2\n")
+    assert run(host, upgrade_profile, "install", faults, old["digest"], "worker_process")["ok"]
+    first, refused, last = run(host, upgrade_profile, env=env, commands=[
+        ("import", sample, old["id"]),
+        ("upgrade", candidate, old["digest"], new["approval"]),
+        ("import", sample, old["id"]),
+    ])
+    check_error(refused, "package_rejected")
+    assert first["ok"] and first["plugin_pid"] == last["plugin_pid"], (first, last)
+    new_trust = {**os.environ, "HPK_CSV_TRUSTED_BUNDLE": str(candidate)}
+    assert run(host, upgrade_profile, "upgrade", candidate, old["digest"], new["approval"],
+               env=new_trust)["result"] == "applied"
+
+    local = scratch / "local profile"
+    assert run(host, local, "install", faults, old["digest"], "in_process")["ok"]
+    assert run(host, local, "upgrade", candidate, old["digest"], new["approval"])["result"] == "restart_required"
+    retained = local / "pending-bundles"
+    assert len(list(retained.iterdir())) == 1
+    rejected = run(host, local, "list", env=env)
+    assert plugin(rejected, old["id"])["digest"] == old["digest"] and not list(retained.iterdir()), rejected
+    assert run(host, local, "upgrade", candidate, old["digest"], new["approval"])["result"] == "restart_required"
+    trusted_candidate = scratch / "trusted candidate"
+    candidate.rename(trusted_candidate)
+    updated = run(host, local, "list", env={**os.environ, "HPK_CSV_TRUSTED_BUNDLE": str(trusted_candidate)})
+    assert plugin(updated, old["id"])["digest"] == new["digest"] and not list(retained.iterdir()), updated
 
 
 def installed_data(profile, plugin_id):
@@ -659,8 +822,10 @@ def verify_package_resources(host, package, scratch, sample, module_name):
         check_error(run(host, profile, "import", sample, info["id"]), "package_changed")
         abandoned = profile / "packages" / ("staging-" + "0" * 64)
         abandoned.mkdir()
+        incomplete = profile / ("incoming-" + "0" * 64)
+        incomplete.mkdir()
         assert run(host, profile, "install", source, info["digest"], mode, "status")["ok"]
-        assert installed.read_bytes() == original and not abandoned.exists()
+        assert installed.read_bytes() == original and not abandoned.exists() and not incomplete.exists()
         assert run(host, profile, "import", sample, info["id"])["table"] is not None
 
 
@@ -1281,7 +1446,10 @@ if __name__ == "__main__":
         host = args.host.resolve()
         scratch = Path(directory)
         if args.hpk:
-            verify_pack(host, args.hpk.resolve(), scratch)
+            hpk = args.hpk.resolve()
+            verify_pack(host, hpk, scratch)
+            verify_bundle(host, hpk, args.package.resolve(), args.faults.resolve(),
+                          args.replacement.resolve(), scratch / "bundles")
         verify(host, args.package.resolve(), args.faults.resolve(),
                args.worker_csv.resolve(), args.replacement.resolve(), scratch)
     print("CSV example passed")

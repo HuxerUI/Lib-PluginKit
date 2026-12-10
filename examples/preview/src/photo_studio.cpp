@@ -40,12 +40,17 @@ struct Result {
   std::vector<Swatch> palette;
 };
 
+struct PendingEffect {
+  File source;
+  PackageInspection inspection;
+};
+
 struct StudioState {
   Bitmap original;
   std::string source;
   std::optional<Result> result;
   std::vector<Effect> effects;
-  std::optional<PackageInfo> pending;
+  std::optional<PendingEffect> pending;
   std::size_t selected = 0;
   std::uint32_t panel_strength = 100;
   std::optional<std::uint32_t> completed_rows;
@@ -228,25 +233,27 @@ void RunAction(const TaskScope& tasks, State<StudioState> state, std::string sta
   });
 }
 
-Task<std::string> InspectSelection(std::shared_ptr<FilePicker> picker, File staging, State<StudioState> state) {
-  auto selected = co_await picker->OpenDirectoryAsync();
+Task<std::string> InspectSelection(std::shared_ptr<PluginManager> manager, std::shared_ptr<FilePicker> picker,
+                                   File staging, State<StudioState> state, bool bundle) {
+  auto selected = bundle ? co_await picker->OpenFileAsync() : co_await picker->OpenDirectoryAsync();
   if (!selected) co_return std::string{};
   state.Update([](StudioState& value) { value.pending.reset(); });
-  const auto children = co_await selected->ListChildrenAsync();
-  if (!children.Succeeded()) throw Error(ErrorCode::Io, children.Error().message);
-  if (std::ranges::none_of(children.Value(), [](const auto& child) { return child.Name() == "plugin.json"; })) {
-    throw Error(ErrorCode::InvalidPackage, "Choose the effect folder containing plugin.json");
-  }
-  // Copy provider-backed directories into app storage before inspecting the package bytes.
   if (!co_await staging.DeleteRecursivelyAsync()) throw Error(ErrorCode::Io, "Could not clear the package staging directory");
   if (!co_await staging.CreateDirectoriesAsync()) throw Error(ErrorCode::Io, "Could not create the package staging directory");
-  auto copied = co_await selected->CopyDirectoryContentsToAsync(staging);
-  if (!copied.Succeeded()) throw Error(ErrorCode::Io, copied.Error().message);
-  auto package = co_await RunWorker([](const File& path) { return PluginManager::InspectPackage(path); }, staging);
-  if (std::ranges::none_of(package.extensions, [](const auto& item) { return item.Point() == Effects.id; })) {
+  const auto source = bundle ? staging.Child("effect.hpk") : staging;
+  // Provider-backed selections need an application-local path for PluginKit.
+  if (bundle) {
+    if (!co_await selected->ImportToAsync(source)) throw Error(ErrorCode::Io, "Could not copy the effect bundle");
+  } else {
+    auto copied = co_await selected->CopyDirectoryContentsToAsync(source);
+    if (!copied.Succeeded()) throw Error(ErrorCode::Io, copied.Error().message);
+  }
+  auto inspected = co_await manager->InspectPackage(source);
+  if (!inspected.approval) throw Error(ErrorCode::PackageRejected, inspected.verification->message);
+  if (std::ranges::none_of(inspected.package.extensions, [](const auto& item) { return item.Point() == Effects.id; })) {
     throw Error(ErrorCode::InvalidPackage, "This package does not provide a photo effect");
   }
-  state.Update([&](StudioState& value) { value.pending = std::move(package); });
+  state.Update([&](StudioState& value) { value.pending = PendingEffect{source, std::move(inspected)}; });
   co_return std::string{};
 }
 
@@ -377,18 +384,19 @@ View StudioContent() {
   const auto* active = model->effects.empty() ? nullptr : &model->effects[model->selected];
   const auto can_install = [&](ExecutionMode mode) {
     if (!ready || !model->pending) return false;
-    const auto& modes = model->pending->execution_modes;
+    const auto& modes = model->pending->inspection.package.execution_modes;
     return std::ranges::find(modes, mode) != modes.end();
   };
   const auto install = [=](ExecutionMode mode) {
     if (!state->pending) return;
     RunAction(tasks, state, "Installing effect…", [=]() -> Task<std::string> {
-      const auto package = *state->pending;
+      const auto pending = *state->pending;
+      const auto& package = pending.inspection.package;
       std::vector<std::string> services;
       if (OffersEffectPanel(package)) {
         services.emplace_back(Contract<PanelFeedback>::Info.id);
       }
-      host->InstallPackage(staging, package.digest, {.mode = mode, .services = std::move(services)});
+      co_await host->InstallPackage(pending.source, *pending.inspection.approval, {.mode = mode, .services = std::move(services)});
       RefreshEffects(*host, state, package.id);
       state.Update([](StudioState& value) { value.pending.reset(); });
       (void)co_await staging.DeleteRecursivelyAsync();
@@ -424,14 +432,19 @@ View StudioContent() {
             co_return std::string{};
           });
         }),
-        Button("Install effect").With(Enabled(ready && picker->CanOpenDirectories())).OnClick([=] {
-          RunAction(tasks, state, "Inspecting effect package…", [=] { return InspectSelection(picker, staging, state); });
+        Button("Install bundle").With(Enabled(ready && picker->CanOpenFiles())).OnClick([=] {
+          RunAction(tasks, state, "Inspecting effect bundle…", [=] { return InspectSelection(host, picker, staging, state, true); });
+        }),
+        Button("Install folder").With(Enabled(ready && picker->CanOpenDirectories())).OnClick([=] {
+          RunAction(tasks, state, "Inspecting effect folder…", [=] { return InspectSelection(host, picker, staging, state, false); });
         }),
       }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
       model->pending ? Surface(colors, Column {
-        Text::Format("Install {} · {}", model->pending->id, model->pending->version).With(FontSize(18.0F)),
-        SelectionArea {Text::Format("SHA-256 {}", model->pending->digest).With(FontSize(12.0F))},
-        OffersEffectPanel(*model->pending) ? Text("Allows the effect controls to report preset selections.") : View{},
+        Text::Format("Install {} · {}", model->pending->inspection.package.id, model->pending->inspection.package.version).With(FontSize(18.0F)),
+        SelectionArea {Text::Format("{} · SHA-256 {}", model->pending->inspection.target,
+            model->pending->inspection.approval->bundle_digest.value_or(model->pending->inspection.package.digest))
+            .With(FontSize(12.0F))},
+        OffersEffectPanel(model->pending->inspection.package) ? Text("Allows the effect controls to report preset selections.") : View{},
         Flow {
           Button("Run in worker").With(Enabled(can_install(ExecutionMode::WorkerProcess)))
               .OnClick([=] { install(ExecutionMode::WorkerProcess); }),

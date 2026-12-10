@@ -55,11 +55,12 @@ string(REPLACE ";" "\n" codec_check_names "${codec_check_headers}")
 file(GENERATE OUTPUT "${codec_check_header_list}" CONTENT "${codec_check_names}\n" NEWLINE_STYLE UNIX)
 list(TRANSFORM codec_check_headers PREPEND "${codec_check_src}/" OUTPUT_VARIABLE codec_check_inputs)
 
+_hpk_tool_command(hpk_command)
 add_custom_command(OUTPUT "${codec_check_files}"
     BYPRODUCTS "${codec_check_dir}/codec_record.h" "${codec_check_dir}/codec_record.bindings.h"
         "${codec_check_dir}/codec_mapped.h" "${codec_check_dir}/codec_mapped.bindings.h"
         "${codec_check_dir}/codec_mappings.h"
-    COMMAND "$<TARGET_FILE:hpk>" gen "${codec_check_src}" "${codec_check_dir}" "${codec_check_header_list}" --
+    COMMAND ${hpk_command} gen "${codec_check_src}" "${codec_check_dir}" "${codec_check_header_list}" --
         "-I${kit_root}/include" "-I$<JOIN:${csv_framework_includes},;-I>" -isystem "${codec_check_src}" ${csv_clang_options}
     DEPENDS hpk "${codec_check_header_list}" ${codec_check_inputs}
     COMMAND_EXPAND_LISTS VERBATIM

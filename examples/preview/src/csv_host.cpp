@@ -16,6 +16,7 @@
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <iomanip>
@@ -1108,7 +1109,7 @@ Task<Json> CheckDisableDuringCreate(const File& profile, const File& package) {
   const auto tasks = UseApplicationTaskScope();
   auto manager = std::make_shared<PluginManager>(profile, std::nullopt, tasks);
   RegisterPoints(*manager);
-  const auto info = PluginManager::InspectPackage(package);
+  const auto info = (co_await manager->InspectPackage(package)).package;
   const auto candidate = std::ranges::find_if(info.extensions, [](const ExtensionInfo& extension) {
     return extension.Point() == Importers.id && MatchesSuffix(extension, ".ssv");
   });
@@ -1120,12 +1121,12 @@ Task<Json> CheckDisableDuringCreate(const File& profile, const File& package) {
     if (error.Code() != ErrorCode::NotFound) throw;
   }
   try {
-    manager->InstallPackage(package, info.digest);
+    co_await manager->InstallPackage(package, {info.digest, {}});
     throw Error(ErrorCode::PluginFailed, "The in-process-only host installed a worker package");
   } catch (const Error& error) {
     if (error.Code() != ErrorCode::UnsupportedMode) throw;
   }
-  manager->InstallPackage(package, info.digest, {.mode = ExecutionMode::InProcess, .services = {}});
+  co_await manager->InstallPackage(package, {info.digest, {}}, {.mode = ExecutionMode::InProcess, .services = {}});
 
   for (int attempt = 0; attempt < 20; ++attempt) {
     struct Outcome {
@@ -1177,8 +1178,14 @@ Task<Json> CheckDisableDuringCreate(const File& profile, const File& package) {
   co_return Json{{"delimiter", delimiter}};
 }
 
+PackageApproval ParseApproval(const std::string& value) {
+  const auto separator = value.find(':');
+  if (separator == std::string::npos) return {value, {}};
+  return {value.substr(0, separator), value.substr(separator + 1)};
+}
+
 Task<UpgradeStatus> Upgrade(PluginManager& manager, const std::vector<std::string>& args) {
-  UpgradeApproval approval{args[2], args[3], {}};
+  UpgradeApproval approval{args[2], ParseApproval(args[3]), {}};
   if (args.size() == 5 && args[4] == "status") approval.services.emplace_back(Contract<csv_import::ImportStatus>::Info.id);
   else if (args.size() != 4) throw Error(ErrorCode::InvalidArgument, CommandHelp);
   return manager.UpgradePackage(File(args[1]), std::move(approval));
@@ -1220,7 +1227,7 @@ Task<Json> CheckUpgradeFailureEvents(PluginManager& manager, std::string plugin,
 }
 
 Task<Json> CheckWorkerUpgrade(PluginManager& manager, const std::vector<std::string>& args) {
-  const auto package = PluginManager::InspectPackage(File(args[1]));
+  const auto package = (co_await manager.InspectPackage(File(args[1]))).package;
   const auto& id = package.id;
   const auto exporters = manager.ListExtensions(Exporters);
   const auto candidate = std::ranges::find(exporters, id, &ExtensionInfo::PluginId);
@@ -1275,12 +1282,14 @@ Task<Json> CheckWorkerUpgrade(PluginManager& manager, const std::vector<std::str
 }
 
 Task<Json> CheckInProcessUpgrade(const File& profile, const std::vector<std::string>& args) {
-  const auto package = PluginManager::InspectPackage(File(args[1]));
-  const auto& id = package.id;
+  std::string id;
+  PackageInfo package;
   const auto tasks = UseApplicationTaskScope();
   {
     PluginManager manager(profile, std::nullopt, tasks);
     RegisterPoints(manager);
+    package = (co_await manager.InspectPackage(File(args[1]))).package;
+    id = package.id;
     auto handle = manager.CreateExtension(Importers, id);
     auto exporter = manager.CreateExtension(Exporters, id);
     (void)handle->Delimiter();
@@ -1457,13 +1466,27 @@ Task<Json> Command(PluginManager& manager, const std::shared_ptr<PreviewImportSt
   if (name == "status" && args.size() == 1) {
     co_return Json{{"last_imported_rows", status->rows ? Json(*status->rows) : Json(nullptr)}};
   }
-  if (name == "inspect" && args.size() == 2) co_return Describe(PluginManager::InspectPackage(File(args[1])));
+  if (name == "inspect" && args.size() == 2) {
+    const auto inspection = co_await manager.InspectPackage(File(args[1]));
+    auto result = Describe(inspection.package);
+    if (!inspection.bundle_targets.empty()) {
+      result["target"] = inspection.target;
+      result["bundle_targets"] = inspection.bundle_targets;
+      result["approval"] = inspection.approval
+          ? Json(inspection.approval->digest + ":" + *inspection.approval->bundle_digest) : Json(nullptr);
+    }
+    if (inspection.verification) {
+      result["verification"] = {{"accepted", inspection.verification->accepted},
+                                {"message", inspection.verification->message}};
+    }
+    co_return result;
+  }
   if (name == "install" && (args.size() == 4 || (args.size() == 5 && args[4] == "status"))) {
     InstallOptions options;
     if (args[3] == "in_process") options.mode = ExecutionMode::InProcess;
     else if (args[3] != "worker_process") throw Error(ErrorCode::InvalidArgument, "Invalid execution mode");
     if (args.size() == 5) options.services.emplace_back(Contract<csv_import::ImportStatus>::Info.id);
-    manager.InstallPackage(File(args[1]), args[2], std::move(options));
+    co_await manager.InstallPackage(File(args[1]), ParseApproval(args[2]), std::move(options));
     co_return Json::object();
   }
   if (name == "upgrade" && (args.size() == 4 || args.size() == 5)) {
@@ -1515,7 +1538,8 @@ Task<Json> Command(PluginManager& manager, const std::shared_ptr<PreviewImportSt
     co_return co_await CheckCatalogEvents(manager, args[1]);
   }
   if (name == "check-upgrade-failure-events" && args.size() == 4) {
-    co_return co_await CheckUpgradeFailureEvents(manager, PluginManager::InspectPackage(File(args[1])).id, &args);
+    const auto inspection = co_await manager.InspectPackage(File(args[1]));
+    co_return co_await CheckUpgradeFailureEvents(manager, inspection.package.id, &args);
   }
   if (name == "check-clean-diagnostics" && args.size() == 2) {
     const auto diagnostic = manager.Diagnostics(args[1]);
@@ -1565,6 +1589,18 @@ std::vector<std::string> Split(const std::string& line) {
   return args;
 }
 
+std::optional<File> TrustedTestBundle() {
+#if defined(_WIN32)
+  wchar_t* value = nullptr;
+  if (_wdupenv_s(&value, nullptr, L"HPK_CSV_TRUSTED_BUNDLE") != 0 || !value) return std::nullopt;
+  const std::unique_ptr<wchar_t, decltype(&std::free)> owned(value, std::free);
+  return File(fs::path(owned.get()).u8string());
+#else
+  if (const auto* value = std::getenv("HPK_CSV_TRUSTED_BUNDLE")) return File(value);
+  return std::nullopt;
+#endif
+}
+
 Task<void> RunCommands(std::span<const fs::path> args, std::function<void()> stop, int& exit_code) {
   try {
     const auto profile = args.empty() ? csv_import::preview::DefaultProfile() : args.front();
@@ -1604,6 +1640,15 @@ Task<void> RunCommands(std::span<const fs::path> args, std::function<void()> sto
     auto status = std::make_shared<PreviewImportStatus>(manager);
     manager.ProvideService<csv_import::ImportStatus>(status);
     RegisterPoints(manager);
+    if (auto trusted = TrustedTestBundle()) {
+      manager.SetPackageVerifier([trusted = std::move(*trusted)](const PackageVerificationSource& source) {
+        if (!source.bundle) return PackageVerification{false, "Untrusted test bundle"};
+        const auto expected = trusted.ReadBytes();
+        const auto candidate = source.bundle->ReadBytes();
+        const bool accepted = expected.Succeeded() && candidate.Succeeded() && expected.Value() == candidate.Value();
+        return PackageVerification{accepted, accepted ? "Trusted test bundle" : "Untrusted test bundle"};
+      });
+    }
     if (args.size() == 3 && args[1] == "check-pending-upgrade-events") {
       auto result = co_await CheckUpgradeFailureEvents(manager, Utf8(args[2]));
       result["ok"] = true;

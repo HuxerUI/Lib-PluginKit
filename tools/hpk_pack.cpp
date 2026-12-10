@@ -239,13 +239,10 @@ void PackPlugin(std::span<const fs::path> arguments) {
 
   const auto& directory = packages.front();
   const auto path = PathText(directory);
-  PackageInfo package;
-  if (std::ranges::find(build_arguments, fs::path("android")) != build_arguments.end()) {
-    const auto manifest = nlohmann::json::parse(AsText(ReadFileBytes(directory / "plugin.json", 64 * 1024)));
-    const auto target_name = manifest.at("target").get<std::string>();
-    if (!target_name.starts_with("android-")) throw Error(ErrorCode::InvalidPackage, "Expected an Android package");
-    package = InspectPackageForTarget(File(path), target_name);
-  } else package = PluginManager::InspectPackage(File(path));
+  const bool android = std::ranges::find(build_arguments, fs::path("android")) != build_arguments.end();
+  const auto package_target = android ? ReadPackageTarget(directory) : PackageTarget;
+  if (android && !package_target.starts_with("android-")) throw Error(ErrorCode::InvalidPackage, "Expected an Android package");
+  const auto package = InspectPackageForTarget(directory, package_target);
   const nlohmann::json result{{"path", path}, {"target", PathText(directory.parent_path().filename())},
       {"id", package.id}, {"version", package.version}, {"digest", package.digest}};
   std::cout << result.dump() << '\n';

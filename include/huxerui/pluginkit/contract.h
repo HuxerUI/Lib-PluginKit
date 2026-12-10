@@ -174,6 +174,8 @@ enum class ErrorCode : std::uint32_t {
   Ambiguous,
   /// The settings revision supplied by the host is no longer current.
   SettingsChanged,
+  /// The host's package verifier rejected the prepared snapshot.
+  PackageRejected,
 };
 
 /// @brief A PluginKit failure with an error code and a human-readable diagnostic.

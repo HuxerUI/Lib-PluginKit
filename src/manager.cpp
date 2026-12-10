@@ -1,11 +1,12 @@
 #include "digest.h"
 #include "extension.h"
+#include "package_bundle.h"
+#include "package_inspection.h"
 #include "plugin_events.h"
 #include "plugin_module.h"
 #include "plugin_settings.h"
 #include "run_transport.h"
 #include "worker_process.h"
-#include "package_inspection.h"
 
 #include <huxerui/pluginkit/plugin.h>
 
@@ -171,9 +172,15 @@ struct Package {
   std::vector<fs::path> resources;
 };
 
+std::string_view ModuleForTarget(std::string_view target) {
+  if (target.starts_with("windows-")) return "plugin.dll";
+  if (target.starts_with("macos-")) return "plugin.dylib";
+  return "plugin.so";
+}
+
 Package ReadPackage(const fs::path& directory, std::string_view target = PackageTarget) try {
-  const auto module_name = target == "windows-x86_64-msvc" ? "plugin.dll" :
-      target == "macos-arm64" || target == "macos-x86_64" ? "plugin.dylib" : "plugin.so";
+  RequireManagedDirectory(directory, ErrorCode::InvalidPackage);
+  const auto module_name = ModuleForTarget(target);
   auto manifest_bytes = ReadFileBytes(directory / "plugin.json", MaxManifest);
   auto module_file = OpenRegularFile(directory / module_name);
   auto module_bytes = ReadFileBytes(module_file.get(), MaxModule);
@@ -216,6 +223,94 @@ Package ReadPackageForApproval(const fs::path& directory, std::string_view targe
   return package;
 }
 
+Package ReadBundleTarget(const fs::path& staging, const BundleIndex& index, std::string_view target) {
+  const auto directory = staging / BundleTargetPath(target);
+  auto payload = ReadPackageForApproval(directory, target);
+  if (payload.info.digest != index.targets.at(std::string(target)) ||
+      payload.info.id != index.id || payload.info.version != index.version) {
+    throw Error(ErrorCode::InvalidPackage, "The payload for " + std::string(target) + " does not match bundle.json");
+  }
+  for (const auto& entry : fs::directory_iterator(directory)) {
+    const auto name = entry.path().filename();
+    if (name != "plugin.json" && name != ModuleForTarget(target) && name != "resources") {
+      throw Error(ErrorCode::InvalidPackage, "Unexpected entry in bundle payload: " + PathText(name));
+    }
+  }
+  return payload;
+}
+
+Package StagePackage(const Package& package, const fs::path& directory, std::string_view target = PackageTarget) {
+  WriteAtomicFile(directory / "plugin.json", package.manifest_bytes);
+  WriteAtomicFile(directory / ModuleForTarget(target), package.module_bytes);
+  for (const auto& relative : package.resources) {
+    const auto output = directory / relative;
+    fs::create_directories(output.parent_path());
+    CopyRegularFile(package.directory / relative, output);
+  }
+  auto staged = ReadPackageForApproval(directory, target);
+  if (staged.info.digest != package.info.digest) {
+    throw Error(ErrorCode::ApprovalMismatch, "The package contents changed while staging the approved snapshot");
+  }
+  return staged;
+}
+
+struct PreparedPackage {
+  std::unique_ptr<PackageStaging> staging;
+  std::optional<BundleSnapshot> bundle;
+  Package package;
+  PackageApproval approval;
+  std::optional<PackageVerification> verification;
+};
+
+PreparedPackage PreparePackage(const fs::path& profile, const File& source,
+                               const std::shared_ptr<const PackageVerifier>& verifier,
+                               const PackageApproval* approved = nullptr) try {
+  const auto path = NativePath(source);
+  const auto status = fs::symlink_status(path);
+  const bool is_bundle = fs::is_regular_file(status);
+  if (!is_bundle && !fs::is_directory(status)) {
+    throw Error(ErrorCode::Io, "Expected a local package file or directory at " + PathText(path));
+  }
+  if (approved && approved->bundle_digest.has_value() != is_bundle) {
+    throw Error(ErrorCode::ApprovalMismatch, "The package source differs from the approved snapshot");
+  }
+
+  auto staging = std::make_unique<PackageStaging>(profile, "incoming-");
+  std::optional<BundleSnapshot> bundle;
+  auto package = [&] {
+    if (!is_bundle) return StagePackage(ReadPackage(path), staging->Path());
+    bundle.emplace(ExtractCurrentBundleTarget(path, staging->Path(), approved ? &*approved->bundle_digest : nullptr));
+    return ReadBundleTarget(staging->Path(), bundle->index, PackageTarget);
+  }();
+  PackageApproval approval{package.info.digest, bundle ? std::optional(bundle->digest) : std::nullopt};
+  if (approved && *approved != approval) {
+    throw Error(ErrorCode::ApprovalMismatch, "The package contents differ from the approved snapshot");
+  }
+
+  std::optional<PackageVerification> verification;
+  if (verifier) {
+    const File directory(PathText(package.directory));
+    const auto zip = bundle ? std::optional(bundle->file) : std::nullopt;
+    try {
+      verification = (*verifier)({package.info, directory, zip});
+    } catch (const std::exception& error) {
+      verification = PackageVerification{false, error.what()};
+    } catch (...) {
+      verification = PackageVerification{false, "The package verifier failed"};
+    }
+  }
+  return {std::move(staging), std::move(bundle), std::move(package), std::move(approval), std::move(verification)};
+} catch (const fs::filesystem_error& error) {
+  throw Error(ErrorCode::Io, "Cannot prepare plugin package: " + std::string(error.what()));
+}
+
+void RequireAccepted(const PreparedPackage& prepared) {
+  if (prepared.verification && !prepared.verification->accepted) {
+    const auto& reason = prepared.verification->message;
+    throw Error(ErrorCode::PackageRejected, reason.empty() ? "The host rejected the plugin package" : reason);
+  }
+}
+
 struct Installed {
   PackageInfo info;
   Json manifest;
@@ -235,6 +330,7 @@ struct PendingUpgrade {
   std::string expected_digest;
   std::string process;
   bool applying;
+  std::optional<std::string> bundle_digest;
 };
 
 using Catalog = std::map<std::string, Installed, std::less<>>;
@@ -322,13 +418,15 @@ Profile ReadProfile(const fs::path& file) {
     }
     for (const auto& entry : upgrades) {
       PendingUpgrade upgrade{ReadInstalled(entry.at("target")), entry.at("expected_digest").get<std::string>(),
-                             entry.at("process").get<std::string>(), entry.at("applying").get<bool>()};
+                             entry.at("process").get<std::string>(), entry.at("applying").get<bool>(), {}};
+      if (entry.contains("bundle_digest")) upgrade.bundle_digest = entry.at("bundle_digest").get<std::string>();
       const auto id = upgrade.target.info.id;
       const auto current = result.plugins.find(id);
       if (current == result.plugins.end() || current->second.info.digest != upgrade.expected_digest ||
           current->second.approval.mode != upgrade.target.approval.mode ||
           current->second.info.version == upgrade.target.info.version ||
           current->second.info.digest == upgrade.target.info.digest || !IsDigest(upgrade.process) ||
+          (upgrade.bundle_digest && !IsDigest(*upgrade.bundle_digest)) ||
           (!upgrade.applying && upgrade.target.approval.mode != ExecutionMode::InProcess) ||
           upgrade.target.data == current->second.data ||
           !result.upgrades.emplace(id, std::move(upgrade)).second) {
@@ -360,6 +458,7 @@ void SaveProfile(const fs::path& file, const Profile& profile) {
   for (const auto& [id, upgrade] : profile.upgrades) {
     upgrades.push_back({{"target", DescribeInstalled(upgrade.target)}, {"expected_digest", upgrade.expected_digest},
                         {"process", upgrade.process}, {"applying", upgrade.applying}});
+    if (upgrade.bundle_digest) upgrades.back()["bundle_digest"] = *upgrade.bundle_digest;
   }
   auto retained = Json::object();
   for (const auto& [id, data] : profile.retained_data) {
@@ -460,6 +559,10 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
     ownership = LockProfile(profile);
     RequireManagedDirectory(profile / "packages");
     RequireManagedDirectory(profile / "data");
+    RequireManagedDirectory(profile / "pending-bundles");
+    RemoveUnusedDirectories(profile, {}, [](const fs::path&, std::string_view name) {
+      return name.starts_with("incoming-") && IsDigest(name.substr(9));
+    });
     profile_state = ReadProfile(profile / "profile.json");
     if (std::ranges::any_of(profile_state.upgrades, [](const auto& entry) { return entry.second.applying; })) {
       auto recovered = profile_state;
@@ -515,8 +618,11 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
   void ChangeWorkerEnabled(const std::string& id, bool enabled, std::stop_token stop);
   Task<void> SetEnabled(std::string id, bool enabled);
   Task<void> SetSettings(std::string id, std::string expected_revision, SettingValues overrides);
-  Task<UpgradeStatus> Upgrade(File directory, UpgradeApproval approval);
-  Task<UpgradeStatus> ApplyUpgrade(std::string id, std::optional<Package> source, UpgradeApproval approval = {});
+  Task<PackageInspection> Inspect(File source);
+  void Install(Package& package, InstallOptions options);
+  Task<UpgradeStatus> Upgrade(File source, UpgradeApproval approval);
+  Task<UpgradeStatus> ApplyUpgrade(std::string id, std::optional<PreparedPackage> source, UpgradeApproval approval = {});
+  std::shared_ptr<const PackageVerifier> GetVerifier() const;
   Task<UninstallStatus> Uninstall(std::string id, std::string expected_digest, PluginDataPolicy data);
   Task<std::vector<PendingChangeResult>> ApplyPending();
   Task<void> RetirePlugin(const std::string& id, PluginStopReason reason);
@@ -581,6 +687,7 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
   };
 
   fs::path PackageDirectory(std::string_view digest) const { return profile / "packages" / std::string(digest); }
+  fs::path PendingBundle(std::string_view digest) const { return profile / "pending-bundles" / std::string(digest); }
   fs::path DataDirectory(std::string_view name) const { return profile / "data" / std::string(name); }
 
   const RegisteredContract& RequirePoint(std::string_view point, ContractInfo expected) const {
@@ -610,6 +717,7 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
   Handle ownership;
   mutable std::mutex mutex;
   Profile profile_state;
+  std::shared_ptr<const PackageVerifier> verifier;
   // Zero is an exclusive package change. A positive value counts in-flight enablement changes.
   std::map<std::string, std::size_t, std::less<>> changes;
   struct RetiredWorker {
@@ -631,6 +739,7 @@ void PluginManager::Impl::CleanupFiles() {
   RequireManagedDirectory(profile / "packages");
   RequireManagedDirectory(profile / "data");
   std::set<std::string, std::less<>> packages;
+  std::set<std::string, std::less<>> bundles;
   std::set<std::string, std::less<>> data;
   for (const auto& [id, plugin] : profile_state.plugins) {
     packages.insert(plugin.info.digest);
@@ -639,6 +748,7 @@ void PluginManager::Impl::CleanupFiles() {
   for (const auto& [id, upgrade] : profile_state.upgrades) {
     packages.insert(upgrade.target.info.digest);
     data.insert(upgrade.target.data);
+    if (upgrade.bundle_digest) bundles.insert(*upgrade.bundle_digest);
   }
   for (const auto& [id, retained] : profile_state.retained_data) data.insert(retained.directory);
 
@@ -648,6 +758,9 @@ void PluginManager::Impl::CleanupFiles() {
         if (name.starts_with("staging-") && IsDigest(name.substr(8))) return true;
         return IsDigest(name) && !retired_workers.contains(name) && !IsInProcessModuleMapped(path / ModuleName);
       });
+  RequireManagedDirectory(profile / "pending-bundles");
+  RemoveUnusedDirectories(profile / "pending-bundles", bundles,
+      [](const fs::path&, std::string_view name) { return IsDigest(name); });
   auto remaining = profile_state.discarded_data;
   std::erase_if(remaining, [&](const auto& name) {
     if (data.contains(name) || std::ranges::any_of(retired_workers, [&](const auto& retired) {
@@ -725,6 +838,7 @@ std::string_view ErrorName(ErrorCode code) noexcept {
     case ErrorCode::Busy: return "busy";
     case ErrorCode::Ambiguous: return "ambiguous";
     case ErrorCode::SettingsChanged: return "settings_changed";
+    case ErrorCode::PackageRejected: return "package_rejected";
   }
   return "unknown";
 }
@@ -802,31 +916,89 @@ void PluginManager::Provide(ContractInfo contract, std::shared_ptr<void> impleme
   }
 }
 
-PackageInfo PluginManager::InspectPackage(const File& directory) {
+void PluginManager::SetPackageVerifier(PackageVerifier verifier) {
   RejectServiceReentry();
-  return ReadPackageForApproval(NativePath(directory)).info;
-}
-
-PackageInfo detail::InspectPackageForTarget(const File& directory, std::string_view target) {
-  constexpr std::array targets{"windows-x86_64-msvc", "macos-arm64", "macos-x86_64",
-      "linux-x86_64-gnu", "linux-aarch64-gnu", "android-arm64-v8a", "android-x86_64"};
-  if (std::ranges::find(targets, target) == targets.end()) throw Error(ErrorCode::InvalidPackage, "Unsupported package target");
-  return ReadPackageForApproval(NativePath(directory), target).info;
-}
-
-void PluginManager::InstallPackage(const File& directory, std::string_view approved_digest, InstallOptions options) {
-  RejectServiceReentry();
-  auto package = ReadPackageForApproval(NativePath(directory));
-  if (package.info.digest != approved_digest) {
-    throw Error(ErrorCode::ApprovalMismatch, "The package contents differ from the approved digest");
-  }
-  package.module_file.reset();
+  auto policy = verifier ? std::make_shared<const PackageVerifier>(std::move(verifier)) : nullptr;
   std::lock_guard lock(impl_->mutex);
   if (impl_->closed) throw Error(ErrorCode::Closed, "The plugin manager is closed");
-  impl_->RequireIdle(package.info.id);
-  impl_->PruneExitedWorkers();
-  impl_->ValidatePackage(package.info, options);
-  const auto& installed = impl_->profile_state.plugins;
+  impl_->verifier.swap(policy);
+}
+
+std::shared_ptr<const PackageVerifier> PluginManager::Impl::GetVerifier() const {
+  std::lock_guard lock(mutex);
+  if (closed) throw Error(ErrorCode::Closed, "The plugin manager is closed");
+  return verifier;
+}
+
+Task<PackageInspection> PluginManager::InspectPackage(File source) {
+  return RunManagement<PackageInspection>(impl_, [source = std::move(source)](Impl& impl) mutable {
+    return impl.Inspect(std::move(source));
+  });
+}
+
+Task<PackageInspection> PluginManager::Impl::Inspect(File source) {
+  auto policy = GetVerifier();
+  co_return co_await RunTransport([self = shared_from_this(), source = std::move(source),
+                                   policy = std::move(policy)](std::stop_token) {
+    auto prepared = PreparePackage(self->profile, source, policy);
+    PackageInspection result{std::move(prepared.package.info), PackageTarget, {},
+                             std::move(prepared.verification), {}};
+    if (prepared.bundle) {
+      for (const auto& [target, digest] : prepared.bundle->index.targets) result.bundle_targets.push_back(target);
+    }
+    if (!result.verification || result.verification->accepted) result.approval = std::move(prepared.approval);
+    return result;
+  });
+}
+
+std::string detail::ReadPackageTarget(const fs::path& directory) try {
+  RequireManagedDirectory(directory, ErrorCode::InvalidPackage);
+  const auto json = ParseJson(ReadFileBytes(directory / "plugin.json", MaxManifest), MaxManifestDepth,
+                              ErrorCode::InvalidPackage);
+  auto target = json.at("target").get<std::string>();
+  if (std::ranges::find(PackageTargets, target) == PackageTargets.end()) {
+    throw Error(ErrorCode::InvalidPackage, "Unsupported package target: " + target);
+  }
+  return target;
+} catch (const Json::exception& error) {
+  throw Error(ErrorCode::InvalidPackage, "Cannot read the package target: " + std::string(error.what()));
+}
+
+PackageInfo detail::InspectPackageForTarget(const fs::path& directory, std::string_view target) {
+  return ReadPackageForApproval(directory, target).info;
+}
+
+PackageInfo detail::InspectBundleTarget(const fs::path& staging, const BundleIndex& index, std::string_view target) {
+  return ReadBundleTarget(staging, index, target).info;
+}
+
+PackageInfo detail::StagePackageForTarget(const fs::path& source, const fs::path& destination,
+                                         std::string_view target) {
+  fs::create_directories(destination);
+  return StagePackage(ReadPackage(source, target), destination, target).info;
+}
+
+Task<void> PluginManager::InstallPackage(File source, PackageApproval approval, InstallOptions options) {
+  return RunManagement<void>(impl_, [source = std::move(source), approval = std::move(approval),
+                                    options = std::move(options)](Impl& impl) mutable -> Task<void> {
+    auto policy = impl.GetVerifier();
+    co_await RunTransport([self = impl.shared_from_this(), source = std::move(source), approval = std::move(approval),
+                           options = std::move(options), policy = std::move(policy)](std::stop_token) mutable {
+      auto prepared = PreparePackage(self->profile, source, policy, &approval);
+      RequireAccepted(prepared);
+      self->Install(prepared.package, std::move(options));
+    });
+  });
+}
+
+void PluginManager::Impl::Install(Package& package, InstallOptions options) {
+  package.module_file.reset();
+  std::lock_guard lock(mutex);
+  if (closed) throw Error(ErrorCode::Closed, "The plugin manager is closed");
+  RequireIdle(package.info.id);
+  PruneExitedWorkers();
+  ValidatePackage(package.info, options);
+  const auto& installed = profile_state.plugins;
   const auto current = installed.find(package.info.id);
   if (current != installed.end() && current->second.info.digest != package.info.digest) {
     throw Error(ErrorCode::AlreadyInstalled, "A different package is installed for this plugin ID");
@@ -835,23 +1007,23 @@ void PluginManager::InstallPackage(const File& directory, std::string_view appro
       (current->second.approval.mode != options.mode || current->second.approval.services != options.services)) {
     throw Error(ErrorCode::AlreadyInstalled, "The installed package already has a different approval");
   }
-  const auto destination = impl_->PackageDirectory(package.info.digest);
+  const auto destination = PackageDirectory(package.info.digest);
   if (current != installed.end()) {
     try {
-      if (ReadPackage(destination).info.digest == approved_digest) return;
+      if (ReadPackage(destination).info.digest == package.info.digest) return;
     } catch (const Error&) {
       // Reinstall the approved bytes if the stored copy is unreadable.
     }
-    if (impl_->workers.contains(package.info.id) || impl_->local_plugins.contains(package.info.id) ||
-        impl_->retired_workers.contains(package.info.digest)) {
+    if (workers.contains(package.info.id) || local_plugins.contains(package.info.id) ||
+        retired_workers.contains(package.info.digest)) {
       throw Error(ErrorCode::Busy, "Disable the plugin before repairing its package");
     }
   }
 
-  impl_->StorePackage(package);
+  StorePackage(package);
   if (current == installed.end()) {
     const auto identity = Identity(package.info);
-    auto candidate = impl_->profile_state;
+    auto candidate = profile_state;
     const auto id = package.info.id;
     auto retained = candidate.retained_data.extract(id);
     auto data = retained.empty() ? DefaultDataName(id) : std::move(retained.mapped().directory);
@@ -863,9 +1035,9 @@ void PluginManager::InstallPackage(const File& directory, std::string_view appro
     }
     candidate.plugins.emplace(id, Installed{std::move(package.info), std::move(package.manifest), true,
                                            std::move(options), std::move(data), NewToken(), std::move(overrides)});
-    impl_->Commit(std::move(candidate));
-    impl_->events->CatalogChanged(identity, PluginCatalogChange::Installed);
-    impl_->CleanupFilesAfterCommit();
+    Commit(std::move(candidate));
+    events->CatalogChanged(identity, PluginCatalogChange::Installed);
+    CleanupFilesAfterCommit();
   }
 }
 
@@ -910,27 +1082,12 @@ void PluginManager::Impl::StorePackage(const Package& package) try {
     throw Error(ErrorCode::Busy, "Restart the host before replacing a mapped plugin library");
   }
   fs::create_directories(destination.parent_path());
-  const auto staged = destination.parent_path() / ("staging-" + NewToken());
-  if (!fs::create_directory(staged)) throw Error(ErrorCode::Io, "Cannot create the package staging directory");
-  try {
-    WriteAtomicFile(staged / "plugin.json", package.manifest_bytes);
-    WriteAtomicFile(staged / ModuleName, package.module_bytes);
-    for (const auto& relative : package.resources) {
-      const auto output = staged / relative;
-      fs::create_directories(output.parent_path());
-      CopyRegularFile(package.directory / relative, output);
-    }
-    // Approve the staged bytes that will be installed, including resources copied after inspection.
-    if (ReadPackageForApproval(staged).info.digest != package.info.digest) {
-      throw Error(ErrorCode::ApprovalMismatch, "The package contents changed while staging the approved snapshot");
-    }
-    fs::remove_all(destination);
-    fs::rename(staged, destination);
-  } catch (...) {
-    std::error_code removal;
-    fs::remove_all(staged, removal);
-    throw;
+  // Recheck the private payload after the verifier, then publish it without a second copy.
+  if (ReadPackageForApproval(package.directory).info.digest != package.info.digest) {
+    throw Error(ErrorCode::ApprovalMismatch, "The prepared payload changed before installation");
   }
+  fs::remove_all(destination);
+  fs::rename(package.directory, destination);
 } catch (const fs::filesystem_error& error) {
   throw Error(ErrorCode::Io, "Cannot store plugin package: " + std::string(error.what()));
 }
@@ -989,39 +1146,43 @@ Task<void> PluginManager::Impl::RetirePlugin(const std::string& id, PluginStopRe
   std::erase_if(retired_workers, [&](const auto& entry) { return entry.second.id == id; });
 }
 
-Task<UpgradeStatus> PluginManager::UpgradePackage(File directory, UpgradeApproval approval) {
-  return RunManagement<UpgradeStatus>(impl_, [directory = std::move(directory), approval = std::move(approval)]
+Task<UpgradeStatus> PluginManager::UpgradePackage(File source, UpgradeApproval approval) {
+  return RunManagement<UpgradeStatus>(impl_, [source = std::move(source), approval = std::move(approval)]
                                        (Impl& impl) mutable {
-    return impl.Upgrade(std::move(directory), std::move(approval));
+    return impl.Upgrade(std::move(source), std::move(approval));
   });
 }
 
-Task<UpgradeStatus> PluginManager::Impl::Upgrade(File directory, UpgradeApproval approval) {
-  auto source = co_await RunTransport([directory = std::move(directory)](std::stop_token) {
-    return ReadPackageForApproval(NativePath(directory));
+Task<UpgradeStatus> PluginManager::Impl::Upgrade(File source, UpgradeApproval approval) {
+  auto policy = GetVerifier();
+  auto prepared = co_await RunTransport([self = shared_from_this(), source = std::move(source),
+                                        policy = std::move(policy), approved = approval.replacement](std::stop_token) {
+    return PreparePackage(self->profile, source, policy, &approved);
   });
-  auto id = source.info.id;
-  co_return co_await ApplyUpgrade(std::move(id), std::move(source), std::move(approval));
+  auto id = prepared.package.info.id;
+  co_return co_await ApplyUpgrade(std::move(id), std::move(prepared), std::move(approval));
 }
 
-Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optional<Package> source,
-                                                      UpgradeApproval approval) {
+Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optional<PreparedPackage> source,
+                                                     UpgradeApproval approval) {
   std::optional<Change> change;
   std::optional<Installed> replacement;
   std::optional<PluginIdentity> identity;
   auto stage = PluginFailureStage::VerifyPackage;
   std::string current_data;
   std::string candidate_data;
+  std::optional<std::string> bundle_digest;
   try {
     std::lock_guard lock(mutex);
     const auto& current = RequireInstalled(id);
     change.emplace(*this, id);
     PruneExitedWorkers();
     if (source) {
-      if (current.info.digest != approval.expected_digest || source->info.digest != approval.approved_digest) {
+      auto& package = source->package;
+      if (current.info.digest != approval.expected_digest) {
         throw Error(ErrorCode::ApprovalMismatch, "The installed or replacement package digest changed");
       }
-      if (current.info.version == source->info.version) {
+      if (current.info.version == package.info.version) {
         throw Error(ErrorCode::InvalidArgument, "An upgrade requires a different plugin release version");
       }
       if (const auto existing = profile_state.upgrades.find(id); existing != profile_state.upgrades.end()) {
@@ -1030,15 +1191,17 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
             : "This plugin already has an approved upgrade");
       }
       InstallOptions options{current.approval.mode, std::move(approval.services)};
-      ValidatePackage(source->info, options);
-      if (retired_workers.contains(source->info.digest)) {
+      ValidatePackage(package.info, options);
+      if (retired_workers.contains(package.info.digest)) {
         throw Error(ErrorCode::Busy, "A previous candidate worker is still retiring");
       }
-      identity = Identity(source->info);
+      identity = Identity(package.info);
+      RequireAccepted(*source);
       stage = PluginFailureStage::StagePackage;
-      source->module_file.reset();
-      StorePackage(*source);
-      replacement.emplace(Installed{std::move(source->info), std::move(source->manifest), current.enabled,
+      package.module_file.reset();
+      StorePackage(package);
+      bundle_digest = source->approval.bundle_digest;
+      replacement.emplace(Installed{std::move(package.info), std::move(package.manifest), current.enabled,
                                      std::move(options), current.data, {}, {}});
     } else {
       const auto found = profile_state.upgrades.find(id);
@@ -1046,6 +1209,7 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
         throw Error(ErrorCode::Busy, "This pending upgrade is not ready to apply");
       }
       replacement.emplace(found->second.target);
+      bundle_digest = found->second.bundle_digest;
       identity = Identity(replacement->info);
     }
 
@@ -1059,7 +1223,15 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
     auto next = profile_state;
     stage = PluginFailureStage::Commit;
     if (source && current.approval.mode == ExecutionMode::InProcess) {
-      next.upgrades.emplace(id, PendingUpgrade{std::move(*replacement), current.info.digest, HostProcessToken(), false});
+      // Retain the exact archive used for approval until the restarted host reapplies its current policy.
+      if (source->bundle) {
+        const auto destination = PendingBundle(*bundle_digest);
+        RequireManagedDirectory(destination.parent_path());
+        fs::create_directories(destination.parent_path());
+        fs::rename(NativePath(source->bundle->file), destination);
+      }
+      next.upgrades.emplace(id, PendingUpgrade{std::move(*replacement), current.info.digest,
+                                              HostProcessToken(), false, bundle_digest});
       Commit(std::move(next));
       change->ReleaseLocked();
       events->CatalogChanged(*identity, PluginCatalogChange::UpgradePending);
@@ -1067,12 +1239,14 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
     }
 
     // Publish the validation record before starting the candidate so a fresh host can recover the old snapshot.
-    next.upgrades.insert_or_assign(id, PendingUpgrade{*replacement, current.info.digest, HostProcessToken(), true});
+    next.upgrades.insert_or_assign(id, PendingUpgrade{*replacement, current.info.digest, HostProcessToken(), true,
+                                                    source ? std::nullopt : bundle_digest});
     Commit(std::move(next));
   } catch (...) {
     if (identity) {
       std::lock_guard lock(mutex);
       change->ReleaseLocked();
+      CleanupFilesAfterCommit();
       events->UpgradeFailed(*identity, stage, std::current_exception());
     }
     throw;
@@ -1095,18 +1269,26 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
       }
       if (replacement->approval.mode == ExecutionMode::WorkerProcess) granted = ApprovedServices(*replacement);
     }
+    auto policy = source ? nullptr : GetVerifier();
+    auto package = co_await RunTransport([self = shared_from_this(), digest = replacement->info.digest,
+                                          bundle_digest, pending = !source, policy = std::move(policy)](std::stop_token) {
+      if (pending) {
+        const auto path = bundle_digest ? self->PendingBundle(*bundle_digest) : self->PackageDirectory(digest);
+        const PackageApproval approved{digest, bundle_digest};
+        auto prepared = PreparePackage(self->profile, File(PathText(path)), policy, &approved);
+        RequireAccepted(prepared);
+      }
+      return self->VerifyPackage(digest);
+    });
     stage = PluginFailureStage::RetirePrevious;
     co_await RetirePlugin(id, PluginStopReason::Upgrading);
     stage = PluginFailureStage::PrepareData;
-    const auto prepare = [self = shared_from_this(), digest = replacement->info.digest, source_data = DataDirectory(current_data),
-                          target_data = DataDirectory(candidate_data)](std::stop_token) {
-      auto package = self->VerifyPackage(digest);
+    co_await RunTransport([source_data = DataDirectory(current_data), target_data = DataDirectory(candidate_data)]
+                          (std::stop_token) {
       RequireManagedDirectory(target_data.parent_path());
       fs::create_directories(target_data.parent_path());
       CopyPluginData(source_data, target_data);
-      return package;
-    };
-    auto package = co_await RunTransport(prepare);
+    });
     if (replacement->enabled && replacement->approval.mode == ExecutionMode::WorkerProcess) {
       stage = PluginFailureStage::StartWorker;
       run = events->Start(*identity, replacement->settings_revision, true);

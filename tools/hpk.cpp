@@ -1,7 +1,7 @@
 #include "digest.h"
+#include "hpk_clang.h"
 #include "hpk_commands.h"
 
-#include <clang-c/Index.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -25,9 +25,9 @@ using huxerui::pluginkit::ErrorCode;
 using namespace huxerui::pluginkit::detail;
 
 std::string Text(CXString value) {
-  const auto* characters = clang_getCString(value);
+  const auto* characters = Clang().clang_getCString(value);
   std::string result = characters ? characters : "";
-  clang_disposeString(value);
+  Clang().clang_disposeString(value);
   return result;
 }
 
@@ -36,7 +36,7 @@ std::vector<CXCursor> Children(CXCursor parent) {
     std::vector<CXCursor> children;
     std::exception_ptr error;
   } visit;
-  clang_visitChildren(parent, [](CXCursor cursor, CXCursor, CXClientData data) noexcept {
+  Clang().clang_visitChildren(parent, [](CXCursor cursor, CXCursor, CXClientData data) noexcept {
     auto& visit = *static_cast<Visit*>(data);
     try {
       visit.children.push_back(cursor);
@@ -50,27 +50,27 @@ std::vector<CXCursor> Children(CXCursor parent) {
   return std::move(visit.children);
 }
 
-std::string Name(CXCursor cursor) { return Text(clang_getCursorSpelling(cursor)); }
+std::string Name(CXCursor cursor) { return Text(Clang().clang_getCursorSpelling(cursor)); }
 
 fs::path CursorPath(CXFile file) {
-  const auto path = Text(clang_getFileName(file));
+  const auto path = Text(Clang().clang_getFileName(file));
   return fs::path(std::u8string(path.begin(), path.end()));
 }
 
 std::string QualifiedName(CXCursor cursor) {
   auto name = Name(cursor);
-  for (auto parent = clang_getCursorSemanticParent(cursor);
+  for (auto parent = Clang().clang_getCursorSemanticParent(cursor);
        parent.kind == CXCursor_Namespace || parent.kind == CXCursor_ClassDecl || parent.kind == CXCursor_StructDecl;
-       parent = clang_getCursorSemanticParent(parent)) {
+       parent = Clang().clang_getCursorSemanticParent(parent)) {
     name = Name(parent) + "::" + name;
   }
   return name;
 }
 
 std::string StandardTemplateName(CXCursor declaration) {
-  auto scope = clang_getCursorSemanticParent(declaration);
-  while (scope.kind == CXCursor_Namespace && clang_Cursor_isInlineNamespace(scope)) {
-    scope = clang_getCursorSemanticParent(scope);
+  auto scope = Clang().clang_getCursorSemanticParent(declaration);
+  while (scope.kind == CXCursor_Namespace && Clang().clang_Cursor_isInlineNamespace(scope)) {
+    scope = Clang().clang_getCursorSemanticParent(scope);
   }
   if (scope.kind == CXCursor_Namespace && QualifiedName(scope) == "std") {
     return "std::" + Name(declaration);
@@ -78,14 +78,14 @@ std::string StandardTemplateName(CXCursor declaration) {
   return QualifiedName(declaration);
 }
 
-bool InHeader(CXCursor cursor) { return clang_Location_isFromMainFile(clang_getCursorLocation(cursor)) != 0; }
+bool InHeader(CXCursor cursor) { return Clang().clang_Location_isFromMainFile(Clang().clang_getCursorLocation(cursor)) != 0; }
 
 [[noreturn]] void Reject(CXCursor cursor, std::string_view message) {
   CXFile file = nullptr;
   unsigned line = 0;
   unsigned column = 0;
-  clang_getSpellingLocation(clang_getCursorLocation(cursor), &file, &line, &column, nullptr);
-  const auto name = file ? Text(clang_getFileName(file)) : "contract";
+  Clang().clang_getSpellingLocation(Clang().clang_getCursorLocation(cursor), &file, &line, &column, nullptr);
+  const auto name = file ? Text(Clang().clang_getFileName(file)) : "contract";
   throw Error(ErrorCode::InvalidArgument, name + ":" + std::to_string(line) + ":" + std::to_string(column) +
               ": " + std::string(message));
 }
@@ -136,9 +136,9 @@ struct Operation {
 };
 
 std::string StreamType(CXType type) {
-  const auto canonical = clang_getCanonicalType(type);
+  const auto canonical = Clang().clang_getCanonicalType(type);
   if (canonical.kind != CXType_Record) return {};
-  const auto name = QualifiedName(clang_getTypeDeclaration(canonical));
+  const auto name = QualifiedName(Clang().clang_getTypeDeclaration(canonical));
   for (const std::string_view stream : {"InputStream", "OutputStream", "AsyncInputStream", "AsyncOutputStream"}) {
     if (name == std::string("huxerui::") + std::string(stream)) return std::string(stream);
   }
@@ -146,11 +146,11 @@ std::string StreamType(CXType type) {
 }
 
 CXType PluginKitArgument(CXType type, std::string_view name) {
-  const auto canonical = clang_getCanonicalType(type);
-  if (StandardTemplateName(clang_getTypeDeclaration(canonical)) == name &&
-      !clang_isConstQualifiedType(canonical) && !clang_isVolatileQualifiedType(canonical)) {
-    auto argument = clang_Type_getTemplateArgumentAsType(type, 0);
-    if (argument.kind == CXType_Invalid) argument = clang_Type_getTemplateArgumentAsType(canonical, 0);
+  const auto canonical = Clang().clang_getCanonicalType(type);
+  if (StandardTemplateName(Clang().clang_getTypeDeclaration(canonical)) == name &&
+      !Clang().clang_isConstQualifiedType(canonical) && !Clang().clang_isVolatileQualifiedType(canonical)) {
+    auto argument = Clang().clang_Type_getTemplateArgumentAsType(type, 0);
+    if (argument.kind == CXType_Invalid) argument = Clang().clang_Type_getTemplateArgumentAsType(canonical, 0);
     return argument;
   }
   return CXType{CXType_Invalid, {}};
@@ -176,7 +176,7 @@ void FindInterfaces(CXCursor parent, HeaderInterfaces& interfaces) {
     } else if (cursor.kind == CXCursor_Namespace || cursor.kind == CXCursor_LinkageSpec) {
       FindInterfaces(cursor, interfaces);
     } else if ((cursor.kind == CXCursor_ClassDecl || cursor.kind == CXCursor_StructDecl) &&
-               clang_isCursorDefinition(cursor)) {
+               Clang().clang_isCursorDefinition(cursor)) {
       if (IsRemote(cursor)) interfaces.definitions.push_back(cursor);
       FindInterfaces(cursor, interfaces);
     }
@@ -229,20 +229,20 @@ void FindWireDefinitions(CXCursor scope, WireDefinitions& definitions) {
     if (cursor.kind == CXCursor_Namespace || cursor.kind == CXCursor_LinkageSpec) {
       FindWireDefinitions(cursor, definitions);
     } else if ((cursor.kind == CXCursor_StructDecl || cursor.kind == CXCursor_ClassDecl) &&
-               clang_isCursorDefinition(cursor) && Name(cursor) == "WireCodec") {
-      const auto primary = clang_getSpecializedCursorTemplate(cursor);
-      if (clang_Cursor_isNull(primary) || QualifiedName(primary) != "huxerui::pluginkit::WireCodec") continue;
-      const auto value = clang_Type_getTemplateArgumentAsType(clang_getCursorType(cursor), 0);
-      if (value.kind != CXType_Invalid) definitions.codecs.push_back({clang_getCanonicalType(value), cursor});
+               Clang().clang_isCursorDefinition(cursor) && Name(cursor) == "WireCodec") {
+      const auto primary = Clang().clang_getSpecializedCursorTemplate(cursor);
+      if (Clang().clang_Cursor_isNull(primary) || QualifiedName(primary) != "huxerui::pluginkit::WireCodec") continue;
+      const auto value = Clang().clang_Type_getTemplateArgumentAsType(Clang().clang_getCursorType(cursor), 0);
+      if (value.kind != CXType_Invalid) definitions.codecs.push_back({Clang().clang_getCanonicalType(value), cursor});
     } else if (cursor.kind == CXCursor_TypedefDecl || cursor.kind == CXCursor_TypeAliasDecl) {
       const auto name = Name(cursor);
       const auto value = std::ranges::find(StandardValues, name, &StandardValue::name);
       if (value == StandardValues.end()) continue;
       // Some standard libraries make the C integer typedefs visible in std with using declarations.
-      const bool global_integer = name != "string" && clang_getCursorSemanticParent(cursor).kind == CXCursor_TranslationUnit &&
-          clang_Location_isInSystemHeader(clang_getCursorLocation(cursor));
+      const bool global_integer = name != "string" && Clang().clang_getCursorSemanticParent(cursor).kind == CXCursor_TranslationUnit &&
+          Clang().clang_Location_isInSystemHeader(Clang().clang_getCursorLocation(cursor));
       if (global_integer || StandardTemplateName(cursor) == "std::" + name) {
-        definitions.values[value - StandardValues.begin()] = clang_getCanonicalType(clang_getCursorType(cursor));
+        definitions.values[value - StandardValues.begin()] = Clang().clang_getCanonicalType(Clang().clang_getCursorType(cursor));
       }
     }
   }
@@ -250,7 +250,7 @@ void FindWireDefinitions(CXCursor scope, WireDefinitions& definitions) {
 
 CXFile SourceFile(CXCursor cursor) {
   CXFile file = nullptr;
-  clang_getSpellingLocation(clang_getCursorLocation(cursor), &file, nullptr, nullptr, nullptr);
+  Clang().clang_getSpellingLocation(Clang().clang_getCursorLocation(cursor), &file, nullptr, nullptr, nullptr);
   return file;
 }
 
@@ -265,7 +265,7 @@ Json DescribeRecord(const ValueCodec& record) {
 std::optional<Type> BuiltinWireType(CXType type, const WireDefinitions& definitions) {
   if (type.kind == CXType_Bool) return Type{"bool", "bool"};
   for (std::size_t i = 0; i < StandardValues.size(); ++i) {
-    if (definitions.values[i].kind != CXType_Invalid && clang_equalTypes(type, definitions.values[i])) {
+    if (definitions.values[i].kind != CXType_Invalid && Clang().clang_equalTypes(type, definitions.values[i])) {
       const auto& value = StandardValues[i];
       return Type{"std::" + std::string(value.name), std::string(value.wire)};
     }
@@ -281,24 +281,24 @@ public:
     bool destructor = false;
     std::set<std::string> names;
     for (const auto cursor : Children(interface)) {
-      if (cursor.kind == CXCursor_CXXAccessSpecifier || clang_isAttribute(cursor.kind)) continue;
-      if (cursor.kind == CXCursor_Destructor && clang_getCXXAccessSpecifier(cursor) == CX_CXXPublic &&
-          clang_CXXMethod_isVirtual(cursor)) {
+      if (cursor.kind == CXCursor_CXXAccessSpecifier || Clang().clang_isAttribute(cursor.kind)) continue;
+      if (cursor.kind == CXCursor_Destructor && Clang().clang_getCXXAccessSpecifier(cursor) == CX_CXXPublic &&
+          Clang().clang_CXXMethod_isVirtual(cursor)) {
         destructor = true;
         continue;
       }
-      const auto count = clang_Cursor_getNumArguments(cursor);
-      if (cursor.kind != CXCursor_CXXMethod || clang_getCXXAccessSpecifier(cursor) != CX_CXXPublic ||
-          !clang_CXXMethod_isPureVirtual(cursor) || count < 0 ||
-          clang_Cursor_isVariadic(cursor) || clang_Type_getCXXRefQualifier(clang_getCursorType(cursor)) != CXRefQualifier_None) {
+      const auto count = Clang().clang_Cursor_getNumArguments(cursor);
+      if (cursor.kind != CXCursor_CXXMethod || Clang().clang_getCXXAccessSpecifier(cursor) != CX_CXXPublic ||
+          !Clang().clang_CXXMethod_isPureVirtual(cursor) || count < 0 ||
+          Clang().clang_Cursor_isVariadic(cursor) || Clang().clang_Type_getCXXRefQualifier(Clang().clang_getCursorType(cursor)) != CXRefQualifier_None) {
         Reject(cursor, "Expected a public pure virtual operation with a typed parameter list");
       }
-      const auto exception_spec = clang_getCursorExceptionSpecificationType(cursor);
+      const auto exception_spec = Clang().clang_getCursorExceptionSpecificationType(cursor);
       if (exception_spec != CXCursor_ExceptionSpecificationKind_None) {
         Reject(cursor, "Remote operations must allow transport errors to propagate");
       }
       const auto name = Name(cursor);
-      const auto method_type = Text(clang_getTypeSpelling(clang_getCursorType(cursor)));
+      const auto method_type = Text(Clang().clang_getTypeSpelling(Clang().clang_getCursorType(cursor)));
       const auto qualifiers = std::string_view(method_type).substr(method_type.rfind(')') + 1);
       if (qualifiers.find("volatile") != std::string_view::npos) {
         Reject(cursor, "Remote operations cannot be volatile-qualified");
@@ -307,24 +307,24 @@ public:
           !names.insert(name).second) {
         Reject(cursor, "Operation names must be unique ordinary method names");
       }
-      auto result = clang_getCursorResultType(cursor);
+      auto result = Clang().clang_getCursorResultType(cursor);
       const auto task_result = PluginKitArgument(result, "huxerui::Task");
       const bool async = task_result.kind != CXType_Invalid;
       if (receiver && !async) Reject(cursor, "An invocation callback operation must return Task");
       if (async) result = task_result;
-      const auto canonical_result = clang_getCanonicalType(result);
+      const auto canonical_result = Clang().clang_getCanonicalType(result);
       const bool view = canonical_result.kind == CXType_Record &&
-          QualifiedName(clang_getTypeDeclaration(canonical_result)) == "huxerui::View";
-      if (view && (async || receiver || clang_isConstQualifiedType(canonical_result) ||
-                   clang_isVolatileQualifiedType(canonical_result))) {
+          QualifiedName(Clang().clang_getTypeDeclaration(canonical_result)) == "huxerui::View";
+      if (view && (async || receiver || Clang().clang_isConstQualifiedType(canonical_result) ||
+                   Clang().clang_isVolatileQualifiedType(canonical_result))) {
         Reject(cursor, "Return View by value as a synchronous extension operation");
       }
       const auto response = view ? Type{"::huxerui::View", "View"} : canonical_result.kind == CXType_Void
           ? Type{"void", "void"} : ReadType(result, cursor, 0);
       Operation operation{name, response,
-                          {}, async, clang_CXXMethod_isConst(cursor) != 0};
+                          {}, async, Clang().clang_CXXMethod_isConst(cursor) != 0};
       for (int index = 0; index < count; ++index) {
-        const auto argument = clang_Cursor_getArgument(cursor, index);
+        const auto argument = Clang().clang_Cursor_getArgument(cursor, index);
         auto parameter = ReadParameter(argument, interface, async, receiver, view);
         operation.parameters.push_back(std::move(parameter));
       }
@@ -363,12 +363,12 @@ public:
 
 private:
   Parameter ReadParameter(CXCursor argument, CXCursor interface, bool async, bool receiver, bool view) {
-    auto type = clang_getCursorType(argument);
-    const auto canonical = clang_getCanonicalType(type);
+    auto type = Clang().clang_getCursorType(argument);
+    const auto canonical = Clang().clang_getCanonicalType(type);
     const auto stream = StreamType(type);
     if (!stream.empty()) {
       if (receiver) Reject(argument, "Invocation callbacks accept only ordinary values");
-      if (clang_isConstQualifiedType(canonical) || clang_isVolatileQualifiedType(canonical) ||
+      if (Clang().clang_isConstQualifiedType(canonical) || Clang().clang_isVolatileQualifiedType(canonical) ||
           stream.starts_with("Async") != (async || view)) {
         Reject(argument, "Pass ordinary streams by value to synchronous calls and async streams to Task or View operations");
       }
@@ -377,12 +377,12 @@ private:
 
     const auto callback = PluginKitArgument(type, "std::shared_ptr");
     if (callback.kind != CXType_Invalid) {
-      const auto declaration = clang_getTypeDeclaration(clang_getCanonicalType(callback));
+      const auto declaration = Clang().clang_getTypeDeclaration(Clang().clang_getCanonicalType(callback));
       const auto file = SourceFile(declaration);
       const auto interface_file = SourceFile(interface);
-      if (receiver || (!async && !view) || !file || !interface_file || clang_File_isEqual(file, interface_file) ||
-          !clang_isCursorDefinition(declaration) || !IsRemote(declaration) ||
-          clang_isConstQualifiedType(callback) || clang_isVolatileQualifiedType(callback)) {
+      if (receiver || (!async && !view) || !file || !interface_file || Clang().clang_File_isEqual(file, interface_file) ||
+          !Clang().clang_isCursorDefinition(declaration) || !IsRemote(declaration) ||
+          Clang().clang_isConstQualifiedType(callback) || Clang().clang_isVolatileQualifiedType(callback)) {
         Reject(argument, "Use a by-value shared_ptr to an HPK_REMOTE callback from a separate header on a Task or View operation");
       }
       const Schema reflected(declaration, definitions_, true);
@@ -394,23 +394,23 @@ private:
     const auto reference = canonical.kind == CXType_LValueReference;
     if (reference) {
       if (async) Reject(argument, "A Task operation must take its arguments by value");
-      type = clang_getPointeeType(canonical);
-      if (!clang_isConstQualifiedType(type) || clang_isVolatileQualifiedType(type)) {
+      type = Clang().clang_getPointeeType(canonical);
+      if (!Clang().clang_isConstQualifiedType(type) || Clang().clang_isVolatileQualifiedType(type)) {
         Reject(argument, "A borrowed argument must be a const reference to an ordinary value");
       }
     }
-    return {ParameterKind::Value, ReadType(clang_getUnqualifiedType(type), argument, 0), Name(argument), reference, {}, {}};
+    return {ParameterKind::Value, ReadType(Clang().clang_getUnqualifiedType(type), argument, 0), Name(argument), reference, {}, {}};
   }
 
   std::optional<Type> ReadMapping(CXType canonical, CXCursor origin, unsigned depth) {
     const bool named = canonical.kind == CXType_Record || canonical.kind == CXType_Enum;
     if (!named && (canonical.kind < CXType_Bool || canonical.kind > CXType_LongDouble)) return std::nullopt;
     const auto mapping = std::ranges::find_if(definitions_.codecs, [&](const auto& codec) {
-      return clang_equalTypes(canonical, codec.value);
+      return Clang().clang_equalTypes(canonical, codec.value);
     });
     if (mapping == definitions_.codecs.end()) return std::nullopt;
 
-    const auto name = Text(clang_getTypeSpelling(canonical));
+    const auto name = Text(Clang().clang_getTypeSpelling(canonical));
     const auto cpp = named ? "::" + name : name;
     const auto found = std::ranges::find(value_codecs, cpp, &ValueCodec::cpp);
     if (found != value_codecs.end()) {
@@ -423,7 +423,7 @@ private:
     });
     if (alias == members.end()) Reject(origin, "WireCodec for '" + name + "' must declare WireType");
     if (!visiting_.insert(cpp).second) Reject(origin, "Recursive WireCodec for '" + name + "'");
-    auto wire = ReadType(clang_getTypedefDeclUnderlyingType(*alias), origin, depth + 1);
+    auto wire = ReadType(Clang().clang_getTypedefDeclUnderlyingType(*alias), origin, depth + 1);
     Type result{cpp, "codec<" + name + "," + wire.wire + ">"};
     value_codecs.push_back({cpp, {}, std::move(wire)});
     visiting_.erase(cpp);
@@ -432,21 +432,21 @@ private:
 
   Type ReadType(CXType type, CXCursor origin, unsigned depth) {
     if (depth >= 16) Reject(origin, "The wire type exceeds the nesting limit");
-    const auto canonical = clang_getCanonicalType(type);
-    if (clang_isConstQualifiedType(canonical) || clang_isVolatileQualifiedType(canonical)) {
+    const auto canonical = Clang().clang_getCanonicalType(type);
+    if (Clang().clang_isConstQualifiedType(canonical) || Clang().clang_isVolatileQualifiedType(canonical)) {
       Reject(origin, "Wire values must be unqualified");
     }
     if (auto mapped = ReadMapping(canonical, origin, depth)) return std::move(*mapped);
     if (auto builtin = BuiltinWireType(canonical, definitions_)) return std::move(*builtin);
-    const auto declaration = clang_getTypeDeclaration(canonical);
+    const auto declaration = Clang().clang_getTypeDeclaration(canonical);
     const auto name = StandardTemplateName(declaration);
 
     if (name == "std::vector" || name == "std::optional") {
-      auto element = clang_Type_getTemplateArgumentAsType(type, 0);
-      if (element.kind == CXType_Invalid) element = clang_Type_getTemplateArgumentAsType(canonical, 0);
+      auto element = Clang().clang_Type_getTemplateArgumentAsType(type, 0);
+      if (element.kind == CXType_Invalid) element = Clang().clang_Type_getTemplateArgumentAsType(canonical, 0);
       if (name == "std::vector") {
-        const auto allocator = clang_Type_getTemplateArgumentAsType(canonical, 1);
-        if (StandardTemplateName(clang_getTypeDeclaration(allocator)) != "std::allocator") {
+        const auto allocator = Clang().clang_Type_getTemplateArgumentAsType(canonical, 1);
+        if (StandardTemplateName(Clang().clang_getTypeDeclaration(allocator)) != "std::allocator") {
           Reject(origin, "A vector must use the standard allocator");
         }
       }
@@ -454,17 +454,17 @@ private:
       return {name + "<" + nested.cpp + ">", name.substr(5) + "<" + nested.wire + ">"};
     }
     if (canonical.kind == CXType_Record && declaration.kind == CXCursor_StructDecl &&
-        clang_Cursor_isNull(clang_getSpecializedCursorTemplate(declaration))) {
+        Clang().clang_Cursor_isNull(Clang().clang_getSpecializedCursorTemplate(declaration))) {
       const auto record = QualifiedName(declaration);
       ReadRecord(declaration, record, depth);
       return {"::" + record, record};
     }
-    Reject(origin, "Unsupported wire type '" + Text(clang_getTypeSpelling(type)) + "'");
+    Reject(origin, "Unsupported wire type '" + Text(Clang().clang_getTypeSpelling(type)) + "'");
   }
 
   void ReadRecord(CXCursor declaration, const std::string& name, unsigned depth) {
-    const auto parent = clang_getCursorSemanticParent(declaration);
-    if (!clang_isCursorDefinition(declaration) || name.empty() || name.starts_with("::") ||
+    const auto parent = Clang().clang_getCursorSemanticParent(declaration);
+    if (!Clang().clang_isCursorDefinition(declaration) || name.empty() || name.starts_with("::") ||
         (parent.kind != CXCursor_TranslationUnit && parent.kind != CXCursor_Namespace)) {
       Reject(declaration, "Use a named record defined at namespace scope in a shared contract header");
     }
@@ -473,12 +473,12 @@ private:
     if (!visiting_.insert(cpp).second) Reject(declaration, "Recursive records are unsupported");
     ValueCodec record{cpp, {}, {}};
     for (const auto cursor : Children(declaration)) {
-      if (cursor.kind == CXCursor_CXXAccessSpecifier || clang_isAttribute(cursor.kind)) continue;
-      if (cursor.kind != CXCursor_FieldDecl || clang_getCXXAccessSpecifier(cursor) != CX_CXXPublic ||
-          clang_Cursor_isBitField(cursor) || Name(cursor).empty()) {
+      if (cursor.kind == CXCursor_CXXAccessSpecifier || Clang().clang_isAttribute(cursor.kind)) continue;
+      if (cursor.kind != CXCursor_FieldDecl || Clang().clang_getCXXAccessSpecifier(cursor) != CX_CXXPublic ||
+          Clang().clang_Cursor_isBitField(cursor) || Name(cursor).empty()) {
         Reject(cursor, "Records may contain only named public fields");
       }
-      record.fields.push_back({Name(cursor), ReadType(clang_getCursorType(cursor), cursor, depth + 1)});
+      record.fields.push_back({Name(cursor), ReadType(Clang().clang_getCursorType(cursor), cursor, depth + 1)});
     }
     value_codecs.push_back(std::move(record));
     visiting_.erase(cpp);
@@ -934,11 +934,15 @@ std::string EmitHost(std::string_view bindings) {
 }
 
 std::vector<std::string> CompilerArguments(const fs::path& base, std::span<const fs::path> options) {
+  const auto& clang = Clang();
   std::vector<std::string> arguments{
-      HPK_CLANG_EXECUTABLE, "-x", "c++", "-std=c++20", "--target=" HPK_CLANG_TARGET,
-      "-resource-dir=" HPK_CLANG_RESOURCE_DIR, "-DHPK_GENERATOR=1", "-I" + PathText(base)};
-#if defined(HPK_CLANG_SYSROOT)
-  arguments.insert(arguments.end(), {"-isysroot", HPK_CLANG_SYSROOT});
+      PathText(clang.executable), "-x", "c++", "-std=c++20", "--target=" HPK_CLANG_TARGET,
+      "-resource-dir=" + PathText(clang.resource_directory), "-DHPK_GENERATOR=1", "-I" + PathText(base)};
+#if defined(__APPLE__)
+  const bool supplied_sysroot = std::ranges::any_of(options, [](const auto& option) {
+    return PathText(option).starts_with("--sysroot") || PathText(option).starts_with("-isysroot");
+  });
+  if (!supplied_sysroot) arguments.push_back("--sysroot=" + PathText(AppleSdk()));
 #endif
   for (const auto& option : options) arguments.push_back(PathText(option));
   return arguments;
@@ -946,13 +950,13 @@ std::vector<std::string> CompilerArguments(const fs::path& base, std::span<const
 
 void CheckDiagnostics(CXTranslationUnit unit, const std::string& path) {
   bool failed = false;
-  for (unsigned i = 0; i < clang_getNumDiagnostics(unit); ++i) {
-    const auto diagnostic = clang_getDiagnostic(unit, i);
-    if (clang_getDiagnosticSeverity(diagnostic) >= CXDiagnostic_Error) {
-      std::cerr << Text(clang_formatDiagnostic(diagnostic, clang_defaultDiagnosticDisplayOptions())) << '\n';
+  for (unsigned i = 0; i < Clang().clang_getNumDiagnostics(unit); ++i) {
+    const auto diagnostic = Clang().clang_getDiagnostic(unit, i);
+    if (Clang().clang_getDiagnosticSeverity(diagnostic) >= CXDiagnostic_Error) {
+      std::cerr << Text(Clang().clang_formatDiagnostic(diagnostic, Clang().clang_defaultDiagnosticDisplayOptions())) << '\n';
       failed = true;
     }
-    clang_disposeDiagnostic(diagnostic);
+    Clang().clang_disposeDiagnostic(diagnostic);
   }
   if (failed) throw Error(ErrorCode::InvalidArgument, "Clang rejected " + path);
 }
@@ -1018,12 +1022,12 @@ void GenerateHeader(CXIndex index, const fs::path& header, const fs::path& relat
   CXTranslationUnit raw = nullptr;
   constexpr auto flags = CXTranslationUnit_SkipFunctionBodies | CXTranslationUnit_KeepGoing |
       CXTranslationUnit_DetailedPreprocessingRecord;
-  const auto status = clang_parseTranslationUnit2FullArgv(index, path.c_str(), arguments.data(),
+  const auto status = Clang().clang_parseTranslationUnit2FullArgv(index, path.c_str(), arguments.data(),
       static_cast<int>(arguments.size()), &input, 1, flags, &raw);
-  std::unique_ptr<std::remove_pointer_t<CXTranslationUnit>, decltype(&clang_disposeTranslationUnit)> unit(
-      raw, clang_disposeTranslationUnit);
+  std::unique_ptr<std::remove_pointer_t<CXTranslationUnit>, decltype(&::clang_disposeTranslationUnit)> unit(
+      raw, Clang().clang_disposeTranslationUnit);
   if (status != CXError_Success) throw Error(ErrorCode::InvalidArgument, "Clang could not open " + path);
-  const auto cursor = clang_getTranslationUnitCursor(unit.get());
+  const auto cursor = Clang().clang_getTranslationUnitCursor(unit.get());
   HeaderInterfaces interfaces;
   FindInterfaces(cursor, interfaces);
   // Auxiliary headers can include bindings that this scan will generate.
@@ -1088,7 +1092,7 @@ void Generate(const fs::path& base, const fs::path& output, const fs::path& list
   const auto arguments = CompilerArguments(base, options);
   std::vector<const char*> argv;
   for (const auto& argument : arguments) argv.push_back(argument.c_str());
-  std::unique_ptr<void, decltype(&clang_disposeIndex)> index(clang_createIndex(0, 0), clang_disposeIndex);
+  std::unique_ptr<void, decltype(&::clang_disposeIndex)> index(Clang().clang_createIndex(0, 0), Clang().clang_disposeIndex);
 
   SdkFiles files;
   for (const auto& [source, relative] : headers) {
@@ -1123,20 +1127,20 @@ void huxerui::pluginkit::detail::GenerateAbi(std::span<const fs::path> options) 
   for (const auto& value : arguments) argv.push_back(value.c_str());
   const char source[] = "#include <huxerui/pluginkit/plugin.h>\n";
   CXUnsavedFile input{"hpk-target-abi.cpp", source, sizeof(source) - 1};
-  auto index = clang_createIndex(0, 0);
+  auto index = Clang().clang_createIndex(0, 0);
   CXTranslationUnit unit = nullptr;
-  const auto status = clang_parseTranslationUnit2FullArgv(index, input.Filename, argv.data(),
+  const auto status = Clang().clang_parseTranslationUnit2FullArgv(index, input.Filename, argv.data(),
       static_cast<int>(argv.size()), &input, 1, CXTranslationUnit_SkipFunctionBodies, &unit);
-  const auto dispose = [&] { if (unit) clang_disposeTranslationUnit(unit); clang_disposeIndex(index); };
+  const auto dispose = [&] { if (unit) Clang().clang_disposeTranslationUnit(unit); Clang().clang_disposeIndex(index); };
   try {
     if (status != CXError_Success) throw Error(ErrorCode::InvalidArgument, "Cannot parse target ABI");
     CheckDiagnostics(unit, input.Filename);
     std::string abi;
-    clang_visitChildren(clang_getTranslationUnitCursor(unit), [](CXCursor cursor, CXCursor, CXClientData data) {
-      if (clang_getCursorKind(cursor) == CXCursor_VarDecl && Text(clang_getCursorSpelling(cursor)) == "CppAbi") {
-        if (auto value = clang_Cursor_Evaluate(cursor)) {
-          if (clang_EvalResult_getKind(value) == CXEval_StrLiteral) *static_cast<std::string*>(data) = clang_EvalResult_getAsStr(value);
-          clang_EvalResult_dispose(value);
+    Clang().clang_visitChildren(Clang().clang_getTranslationUnitCursor(unit), [](CXCursor cursor, CXCursor, CXClientData data) {
+      if (Clang().clang_getCursorKind(cursor) == CXCursor_VarDecl && Text(Clang().clang_getCursorSpelling(cursor)) == "CppAbi") {
+        if (auto value = Clang().clang_Cursor_Evaluate(cursor)) {
+          if (Clang().clang_EvalResult_getKind(value) == CXEval_StrLiteral) *static_cast<std::string*>(data) = Clang().clang_EvalResult_getAsStr(value);
+          Clang().clang_EvalResult_dispose(value);
         }
       }
       return CXChildVisit_Recurse;

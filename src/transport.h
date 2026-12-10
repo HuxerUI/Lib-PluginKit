@@ -31,7 +31,7 @@ using Deadline = std::chrono::steady_clock::time_point;
 
 inline bool IsErrorCode(std::uint32_t code) {
   return code >= static_cast<std::uint32_t>(ErrorCode::InvalidArgument) &&
-         code <= static_cast<std::uint32_t>(ErrorCode::SettingsChanged);
+         code <= static_cast<std::uint32_t>(ErrorCode::PackageRejected);
 }
 
 struct ExpectedExtension {

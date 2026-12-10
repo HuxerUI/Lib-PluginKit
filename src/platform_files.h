@@ -36,6 +36,9 @@ inline constexpr char PackageTarget[] = "linux-x86_64-gnu";
 inline constexpr char ModuleName[] = "plugin.so";
 #endif
 
+inline constexpr std::array PackageTargets{"windows-x86_64-msvc", "macos-arm64", "macos-x86_64",
+    "linux-x86_64-gnu", "linux-aarch64-gnu", "android-arm64-v8a", "android-x86_64"};
+
 template<class Consume>
 void ReadFileChunks(const Handle& file, Consume consume) {
   std::array<std::byte, 64 * 1024> buffer;

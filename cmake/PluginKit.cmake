@@ -84,6 +84,14 @@ function(_hpk_set_abi target)
         "HPK_SDK_ABI=\"$<IF:$<CONFIG:Debug>,debug,release>-${HuxerUI_VERSION}\"")
 endfunction()
 
+function(_hpk_tool_command output)
+    set(command "$<TARGET_FILE:hpk>")
+    if (HPK_LLVM_ROOT)
+        list(PREPEND command "${CMAKE_COMMAND}" -E env "HPK_LLVM_ROOT=${HPK_LLVM_ROOT}")
+    endif ()
+    set(${output} "${command}" PARENT_SCOPE)
+endfunction()
+
 # Publish the selected public headers and the bindings for their marked interfaces.
 function(hpk_add_sdk target)
     if (HUXERUI_LIBRARY_GRAPH_ONLY)
@@ -195,6 +203,22 @@ function(hpk_add_sdk target)
     file(GENERATE OUTPUT "${header_list}" CONTENT "${header_names}\n" NEWLINE_STYLE UNIX)
     set(sdk_source "${base}")
     set(sdk_files "${header_list}")
+    _hpk_tool_command(hpk_command)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        _hpk_package_target(build_target)
+        string(REGEX REPLACE "^macos-" "" architecture "${build_target}")
+        list(PREPEND SDK_CLANG_OPTIONS "--target=${architecture}-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        if (IS_DIRECTORY "${CMAKE_OSX_SYSROOT}")
+            list(PREPEND SDK_CLANG_OPTIONS "-isysroot" "${CMAKE_OSX_SYSROOT}")
+        endif ()
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        _hpk_package_target(build_target)
+        if (build_target STREQUAL "linux-aarch64-gnu")
+            list(PREPEND SDK_CLANG_OPTIONS "--target=aarch64-linux-gnu")
+        else ()
+            list(PREPEND SDK_CLANG_OPTIONS "--target=x86_64-pc-linux-gnu")
+        endif ()
+    endif ()
     if (ANDROID)
         _hpk_android_host_tool()
         if (ANDROID_ABI STREQUAL "arm64-v8a")
@@ -212,7 +236,7 @@ function(hpk_add_sdk target)
         set(sdk_files "${sdk_source}/.hpk-sdk-files")
         set(framework_includes "$<TARGET_PROPERTY:HuxerUI::huxerui,INTERFACE_INCLUDE_DIRECTORIES>")
         add_custom_command(OUTPUT "${sdk_files}"
-            COMMAND "$<TARGET_FILE:hpk>" gen "${base}" "${sdk_source}" "${header_list}" --
+            COMMAND ${hpk_command} gen "${base}" "${sdk_source}" "${header_list}" --
                 "-I${kit}/include" "-I$<JOIN:${framework_includes},;-I>" ${SDK_CLANG_OPTIONS} ${android_options}
             DEPENDS hpk "${header_list}" ${sdk_inputs} ${kit_inputs}
             COMMAND_EXPAND_LISTS VERBATIM)
@@ -221,7 +245,7 @@ function(hpk_add_sdk target)
     if (ANDROID)
         get_target_property(stamp_includes HuxerUI::huxerui INTERFACE_INCLUDE_DIRECTORIES)
         list(TRANSFORM stamp_includes PREPEND "-I")
-        set(stamp_command "$<TARGET_FILE:hpk>" abi "${directory}/cpp-abi.txt" -- "-I${kit}/include"
+        set(stamp_command ${hpk_command} abi "${directory}/cpp-abi.txt" -- "-I${kit}/include"
             ${stamp_includes} ${android_options})
         set(stamp_dependency hpk hpk_runtime)
         set(runtime_commands COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}/runtime/${ANDROID_ABI}"
