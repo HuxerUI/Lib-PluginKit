@@ -942,7 +942,10 @@ std::vector<std::string> CompilerArguments(const fs::path& base, std::span<const
   const bool supplied_sysroot = std::ranges::any_of(options, [](const auto& option) {
     return PathText(option).starts_with("--sysroot") || PathText(option).starts_with("-isysroot");
   });
-  if (!supplied_sysroot) arguments.push_back("--sysroot=" + PathText(AppleSdk()));
+  if (!supplied_sysroot) {
+    arguments.emplace_back("-isysroot");
+    arguments.push_back(PathText(AppleSdk()));
+  }
 #endif
   for (const auto& option : options) arguments.push_back(PathText(option));
   return arguments;
