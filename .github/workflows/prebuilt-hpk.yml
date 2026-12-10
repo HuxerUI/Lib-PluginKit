@@ -68,7 +68,20 @@ jobs:
         run: |
           git config --global core.longpaths true
           "CMAKE_GENERATOR=Visual Studio 17 2022" >> $env:GITHUB_ENV
-          "HPK_LLVM_ROOT=$env:ProgramFiles/LLVM" >> $env:GITHUB_ENV
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22.1.1'
+          $installer = Join-Path $env:RUNNER_TEMP 'LLVM-22.1.1-win64.exe'
+          $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.1/LLVM-22.1.1-win64.exe'
+          curl.exe --fail --silent --show-error --location --retry 3 $url --output $installer
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download LLVM 22.1.1' }
+          $expected = 'e7fec06b4696be82bf8d4b846ebf6b810ed6f27d9eefdce46baf5330ea6e9ed4'
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Unexpected SHA-256 for LLVM 22.1.1'
+          }
+          7z x $installer "-o$llvm" -y 'bin/clang.exe' 'bin/libclang.dll' 'include/clang-c/*' 'lib/clang/*'
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$llvm/bin/libclang.dll")) {
+            throw 'Could not extract the LLVM host tools'
+          }
+          "HPK_LLVM_ROOT=$llvm" >> $env:GITHUB_ENV
       - name: Set up Linux build tools
         if: runner.os == 'Linux'
         run: |
