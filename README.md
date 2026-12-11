@@ -17,6 +17,7 @@ Worker execution provides process fault isolation for trusted plugins. Workers r
 | Linux | `aarch64` | `linux-aarch64-gnu` | `plugin.so` |
 | Android | `arm64-v8a` | `android-arm64-v8a` | `plugin.so` |
 | Android | `x86_64` | `android-x86_64` | `plugin.so` |
+| iOS | — | `ios-arm64` | ExtensionKit `.appex` |
 
 HuxerUI can select both macOS slices for a universal app build from a source SDK and universal dependencies. Each PluginKit v1 package targets one ABI.
 
@@ -103,7 +104,7 @@ For in-process-only interfaces, select the header through `HEADERS` and provide 
 
 ### Use the prebuilt host tool
 
-CMake automatically uses the `hpk` executable from `prebuilt/hpk/<host>/` when its source fingerprint matches the PluginKit checkout. The desktop manifest targets in the platform table are also the host directory names. Select the directory for the build machine, including when targeting Android. For shell commands, call the executable by path or add its directory to `PATH`. Windows names the executable `hpk.exe`. PluginKit and its worker still build against the application's target SDK.
+CMake automatically uses the `hpk` executable from `prebuilt/hpk/<host>/` when its source fingerprint matches the PluginKit checkout. The desktop manifest targets in the platform table are also the host directory names. Select the directory for the build machine, including when targeting Android or iOS. For shell commands, call the executable by path or add its directory to `PATH`. Windows names the executable `hpk.exe`. PluginKit and its worker still build against the application's target SDK.
 
 CMake builds `hpk` from source when it has no matching prebuilt executable. Set `HPK_HOST_TOOL` as a CMake cache or environment variable to use a particular executable, or set `HPK_USE_PREBUILT_HOST_TOOL=OFF` to build from source.
 
@@ -621,6 +622,7 @@ Photo Studio and the CSV command mode share the same preview app. Keep a checkou
 | macOS | `huxerui build macos --abi arm64 --config release` | `example_lib_plugin_kit.app/Contents/MacOS/example_lib_plugin_kit` |
 | Linux | `huxerui build linux --abi x86_64 --config release` | `example_lib_plugin_kit` |
 | Android | `huxerui build android --abi arm64-v8a --config debug` | `app-debug.apk` |
+| iOS | `huxerui build ios` | `Lib-PluginKit Preview.app` |
 
 On desktop the preview publishes its plugin SDK in `sdk/` under the build directory printed by the CLI. On Android, use `platform/android/app/.cxx/Debug/<configuration-hash>/<abi>/sdk` and `platform/android/app/build/outputs/apk/debug/app-debug.apk`, relative to `examples/preview`.
 
