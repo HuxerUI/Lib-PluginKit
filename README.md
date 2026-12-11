@@ -1,6 +1,6 @@
 # Lib-PluginKit
 
-Lib-PluginKit lets a HuxerUI application install C++ plugin packages from local files. A host registers typed extension points and approves an execution mode for each installed plugin. It calls the same interface with `handle->Method()` in either mode. In-process plugins use native C++ calls. Worker plugins run in a separate, windowless HuxerUI application and use IPC for calls.
+Lib-PluginKit lets a HuxerUI application install C++ plugin packages from local files or register iOS App Extensions. A host registers typed extension points and approves an execution mode for each installed plugin. It calls the same interface with `handle->Method()` in either mode. In-process plugins use native C++ calls. Worker plugins run in a separate, windowless HuxerUI Runtime and use IPC for calls.
 
 Worker execution provides process fault isolation for trusted plugins. Workers run with the application's user permissions. [Run the CSV example](#run-the-csv-example) to try both modes, streams, callbacks, and settings with independently built packages.
 
@@ -389,9 +389,21 @@ The app owns source selection and imports provider-backed files or directories t
 
 Android builds require API 23 or later and a matching NDK and SDK ABI. Publishing an Android plugin SDK uses the [native `hpk`](#use-the-prebuilt-host-tool) with NDK compiler options. The `hpk abi` step is required even with `HPK_BUILD_GENERATOR=OFF`.
 
+## iOS App Extensions
+
+iOS 26 uses the static HuxerUI SDK and Xcode 26 or newer. The provider signs an independently installed app containing an ExtensionKit `.appex`. Link the plugin implementation into that extension and keep the v1 exports and manifest. Use `ios-arm64` for the manifest target and `worker_process` for its execution mode. The system installs and updates the containing app.
+
+Declare an extension point in the host with `AppExtensionPoint.Definition` and start `IOSPluginHost` from the host's Swift shell. Bind the provider's extension to the host bundle identifier and extension point name. Add the local Swift package at `platform/ios/PluginKit` to the host and extension targets. The extension supplies `IOSPluginExtension.configuration` with a native function that calls `hpk_ios_configure_extension_v1` with its `pluginkit_query_v1` export. Enable `EX_ENABLE_EXTENSION_POINT_GENERATION` on both Xcode targets.
+
+Construct the manager with `RuntimeDesc::IOS()`. Use the system extension browser to enable an installed extension, then choose it from `ListSystemExtensions()`. The iOS versions of `InspectPackage()`, `InstallPackage()`, and `UpgradePackage()` accept that candidate. The verifier gets the system identity in `system_extension` and a digest of the release description reported by the extension. Use the system identity for an allowlist. Runtime calls, service grants, and remote Views use the v1 contracts.
+
+`SetEnabled()` and `UninstallPackage()` manage the host's registration. The extension's writable data lives in the provider's container. Uninstalling with `PluginDataPolicy::Delete` clears the host's saved settings and allocates a fresh data directory on reinstall. The provider controls cleanup inside its own container.
+
+The Swift bridge opens an XPC session and hands off connected sockets for the v1 command channel, view callbacks, and RemoteRender. Plugin resources are read from the extension's own bundle. Inspection can cache the compiled resources needed for the host settings UI, with the release description and resource snapshot bounded by the v1 payload limit.
+
 ## Install and call from the host
 
-Create one `PluginManager` per writable profile on the owning HuxerUI application thread. Supply `RuntimeDesc::Executable(worker_executable)` on desktop, `RuntimeDesc::Android()` on Android, or `std::nullopt` for in-process-only use. Register the extension points, host services, and any package verifier on each startup, then await `ApplyPendingChanges()` before using installed plugins. Each result reports any error applying a staged upgrade.
+Create one `PluginManager` per writable profile on the owning HuxerUI application thread. Supply `RuntimeDesc::Executable(worker_executable)` on desktop, `RuntimeDesc::Android()` on Android, or `RuntimeDesc::IOS()` on iOS. Use `std::nullopt` for in-process-only desktop or Android hosts. Register the extension points, host services, and any package verifier on each startup, then await `ApplyPendingChanges()` before using installed plugins. Each result reports any error applying a staged upgrade.
 
 ```cpp
 #include "text_formatter.host.h"
@@ -631,6 +643,14 @@ Launch the preview executable with no arguments, or open the preview APK on Andr
 Choose **Run in worker** or **Run in app** for Warm Tone to try the same plugin view in either mode. Its slider and presets set the strength. **Apply** streams the result pixels back to the host and updates the color swatches using the returned palette. **Soft · 35%** exercises a retained callback object, and **Golden · 80%** exercises an approved host service. **Remove effect** unmounts the view and releases its use of the extension handle. Black & White uses the studio's own strength slider. [Host UI](examples/preview/src/photo_studio.cpp) · [Filter contract](examples/preview/sdk/photo/image_filter.h) · [View contract](examples/preview/sdk/photo/effect_panel.h)
 
 The sample is [Mountain Lake Sunset](https://commons.wikimedia.org/wiki/File:Mountain_Lake_Sunset.jpg) by 420 Photography, dedicated to the public domain under CC0 1.0.
+
+### Run Photo Studio on iOS
+
+Set the development team in `examples/preview/platform/ios/Config/Local.xcconfig` and run `huxerui build ios` from `examples/preview` to generate the Xcode library integration and build the preview. Install the preview on an iOS 26 device. Use `HPK_LLVM_ROOT` or `HPK_HOST_TOOL` when the native SDK generator needs an explicit toolchain. The Xcode build log prints the published Photo Studio plugin SDK path.
+
+Open `examples/photo_filters/plugin/platform/ios/WarmToneProvider.xcodeproj`. Copy the example local configuration and set the provider's development team, `HUXERUI_HOME`, and `PHOTO_STUDIO_SDK` to the path published above. Build and install the **WarmToneProvider** scheme on the same device. If you change the Photo Studio bundle ID for signing, match it in the provider's `AppExtensionPoint.Identifier`.
+
+In Photo Studio, open **Manage extensions**, enable **Warm Tone**, then select **Refresh extensions** and approve the effect. Try **Soft · 35%**, **Golden · 80%**, and **Apply** to exercise the remote View, receiver, host service, and image streams. Disable the extension in the system browser and refresh to test removal from the view. **Remove effect** removes the host's approval and registration. [Warm Tone extension entry](examples/photo_filters/plugin/platform/ios/Extension/WarmToneExtension.swift)
 
 ## Run the CSV example
 

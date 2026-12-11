@@ -15,15 +15,26 @@
 namespace huxerui::pluginkit::detail {
 
 class StreamIo;
+#if HPK_PLATFORM_IOS
+class IOSSession;
+#endif
 
 class Worker : public std::enable_shared_from_this<Worker> {
 public:
+#if HPK_PLATFORM_IOS
+  Worker(std::string_view system_extension, std::vector<RegisteredService> services, TaskScope callbacks,
+         PluginStartup startup, std::shared_ptr<PluginRun> run, Deadline start_deadline, std::stop_token stop);
+  std::uint64_t OpenRenderEndpoint(int peer, Deadline deadline, std::stop_token stop);
+  void CloseRenderEndpoint(std::uint64_t token) noexcept;
+#else
   Worker(const std::filesystem::path& executable, const std::filesystem::path& module_path,
          const Handle& verified_module, std::vector<RegisteredService> services, TaskScope callbacks,
          PluginStartup startup, std::shared_ptr<PluginRun> run, Deadline start_deadline);
+#endif
   ~Worker();
 
   std::optional<std::uint32_t> Pid() const noexcept;
+  bool Connected() const noexcept;
   bool Available() const noexcept { return active_ && !shutting_down_; }
   void Activate(Deadline deadline, std::stop_token stop, bool started, bool wait_for_slot = true);
   Frame Request(Frame request, std::chrono::milliseconds timeout, std::stop_token stop = {},
@@ -118,7 +129,10 @@ private:
   std::uint32_t next_view_callback_id_ = 0;
   bool view_callbacks_closed_ = false;
 
-#if defined(__ANDROID__)
+#if HPK_PLATFORM_IOS
+  std::unique_ptr<IOSSession> ios_session_;
+  std::jthread interruption_watch_;
+#elif defined(__ANDROID__)
   Handle socket_;
   Handle view_callback_socket_;
   std::atomic<pid_t> pid_{0};

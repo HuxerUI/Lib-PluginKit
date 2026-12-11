@@ -16,6 +16,10 @@
 #include <ranges>
 #include <utility>
 
+#if HPK_PLATFORM_IOS
+extern "C" void hpk_photo_manage_extensions();
+#endif
+
 namespace photo_studio {
 namespace {
 
@@ -41,7 +45,11 @@ struct Result {
 };
 
 struct PendingEffect {
+#if HPK_PLATFORM_IOS
+  SystemExtensionCandidate source;
+#else
   File source;
+#endif
   PackageInspection inspection;
 };
 
@@ -51,6 +59,9 @@ struct StudioState {
   std::optional<Result> result;
   std::vector<Effect> effects;
   std::optional<PendingEffect> pending;
+#if HPK_PLATFORM_IOS
+  std::vector<SystemExtensionCandidate> system_extensions;
+#endif
   std::size_t selected = 0;
   std::uint32_t panel_strength = 100;
   std::optional<std::uint32_t> completed_rows;
@@ -61,7 +72,10 @@ struct StudioState {
 };
 
 RuntimeDesc StudioRuntime(const AppDirectories& dirs) {
-#if defined(__ANDROID__)
+#if HPK_PLATFORM_IOS
+  (void)dirs;
+  return RuntimeDesc::IOS();
+#elif defined(__ANDROID__)
   (void)dirs;
   return RuntimeDesc::Android();
 #else
@@ -233,6 +247,19 @@ void RunAction(const TaskScope& tasks, State<StudioState> state, std::string sta
   });
 }
 
+#if HPK_PLATFORM_IOS
+Task<std::string> InspectSelection(std::shared_ptr<PluginManager> manager, SystemExtensionCandidate source,
+                                   State<StudioState> state) {
+  state.Update([](StudioState& value) { value.pending.reset(); });
+  auto inspected = co_await manager->InspectPackage(source);
+  if (!inspected.approval) throw Error(ErrorCode::PackageRejected, inspected.verification->message);
+  if (std::ranges::none_of(inspected.package.extensions, [](const auto& item) { return item.Point() == Effects.id; })) {
+    throw Error(ErrorCode::InvalidPackage, "This extension does not provide a photo effect");
+  }
+  state.Update([&](StudioState& value) { value.pending = PendingEffect{std::move(source), std::move(inspected)}; });
+  co_return std::string{};
+}
+#else
 Task<std::string> InspectSelection(std::shared_ptr<PluginManager> manager, std::shared_ptr<FilePicker> picker,
                                    File staging, State<StudioState> state, bool bundle) {
   auto selected = bundle ? co_await picker->OpenFileAsync() : co_await picker->OpenDirectoryAsync();
@@ -256,6 +283,7 @@ Task<std::string> InspectSelection(std::shared_ptr<PluginManager> manager, std::
   state.Update([&](StudioState& value) { value.pending = PendingEffect{source, std::move(inspected)}; });
   co_return std::string{};
 }
+#endif
 
 View Surface(const ColorScheme& colors, View contents) {
   return std::move(contents).With(Padding(18.0F), Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
@@ -349,7 +377,9 @@ View StudioContent() {
   const bool compact = UseViewportClass() == ViewportClass::Compact;
   const auto sample = UseImage(photo_studio_assets::images::mountain_lake);
   const auto dirs = UseApplication().Directories();
+#if !HPK_PLATFORM_IOS
   const auto staging = dirs.temporary_directory.Child("photo-studio-package");
+#endif
   const auto picker = UseService<FilePicker>();
   const auto tasks = UseTaskScope();
   const auto callbacks = UseApplicationTaskScope();
@@ -370,6 +400,9 @@ View StudioContent() {
       host->ProvideService<PanelFeedback>(std::make_shared<PanelEvents>(state));
       const auto changes = co_await host->ApplyPendingChanges();
       RefreshEffects(*host, state);
+#if HPK_PLATFORM_IOS
+      state.Update([&](StudioState& value) { value.system_extensions = host->ListSystemExtensions(); });
+#endif
       manager = std::move(host);
       for (const auto& change : changes) {
         if (change.error) co_return change.message;
@@ -382,6 +415,28 @@ View StudioContent() {
   const bool ready = host && !state->busy;
   const auto model = state.operator->();
   const auto* active = model->effects.empty() ? nullptr : &model->effects[model->selected];
+#if HPK_PLATFORM_IOS
+  const auto install = [=] {
+    if (!state->pending) return;
+    RunAction(tasks, state, "Registering effect…", [=]() -> Task<std::string> {
+      const auto pending = *state->pending;
+      const auto& package = pending.inspection.package;
+      std::vector<std::string> services;
+      if (OffersEffectPanel(package)) services.emplace_back(Contract<PanelFeedback>::Info.id);
+      const auto installed = host->ListPlugins();
+      const auto current = std::ranges::find_if(installed, [&](const auto& plugin) { return plugin.package.id == package.id; });
+      if (current != installed.end() && current->package.digest != package.digest) {
+        co_await host->UpgradePackage(pending.source,
+            {current->package.digest, *pending.inspection.approval, std::move(services)});
+      } else {
+        co_await host->InstallPackage(pending.source, *pending.inspection.approval, {.services = std::move(services)});
+      }
+      RefreshEffects(*host, state, package.id);
+      state.Update([](StudioState& value) { value.pending.reset(); });
+      co_return "Effect registered.";
+    });
+  };
+#else
   const auto can_install = [&](ExecutionMode mode) {
     if (!ready || !model->pending) return false;
     const auto& modes = model->pending->inspection.package.execution_modes;
@@ -403,6 +458,7 @@ View StudioContent() {
       co_return "Effect installed.";
     });
   };
+#endif
 
   const float height = compact ? 220.0F : 288.0F;
   auto original = PhotoPane(colors, "Original", model->original.HasValue() ?
@@ -432,24 +488,51 @@ View StudioContent() {
             co_return std::string{};
           });
         }),
+#if HPK_PLATFORM_IOS
+        Button("Manage extensions").With(Enabled(ready)).OnClick([] { hpk_photo_manage_extensions(); }),
+        Button("Refresh extensions").With(Enabled(ready)).OnClick([=] {
+          const auto selected = state->effects.empty() ? std::string{} : std::string(state->effects[state->selected].extension.PluginId());
+          RefreshEffects(*host, state, selected);
+          state.Update([&](StudioState& value) { value.system_extensions = host->ListSystemExtensions(); });
+        }),
+#else
         Button("Install bundle").With(Enabled(ready && picker->CanOpenFiles())).OnClick([=] {
           RunAction(tasks, state, "Inspecting effect bundle…", [=] { return InspectSelection(host, picker, staging, state, true); });
         }),
         Button("Install folder").With(Enabled(ready && picker->CanOpenDirectories())).OnClick([=] {
           RunAction(tasks, state, "Inspecting effect folder…", [=] { return InspectSelection(host, picker, staging, state, false); });
         }),
+#endif
       }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
+#if HPK_PLATFORM_IOS
+      Flow {
+        ForEach(std::views::iota(std::size_t{0}, model->system_extensions.size()), [&](std::size_t index) {
+          const auto source = model->system_extensions[index];
+          return Button(std::string(source.DisplayName())).With(Enabled(ready)).OnClick([=] {
+            RunAction(tasks, state, "Inspecting effect…", [=] { return InspectSelection(host, source, state); });
+          }).Key(source.BundleIdentifier());
+        }),
+      }.With(Spacing(8.0F)),
+#endif
       model->pending ? Surface(colors, Column {
         Text::Format("Install {} · {}", model->pending->inspection.package.id, model->pending->inspection.package.version).With(FontSize(18.0F)),
         SelectionArea {Text::Format("{} · SHA-256 {}", model->pending->inspection.target,
+#if HPK_PLATFORM_IOS
+            model->pending->inspection.package.digest)
+#else
             model->pending->inspection.approval->bundle_digest.value_or(model->pending->inspection.package.digest))
+#endif
             .With(FontSize(12.0F))},
         OffersEffectPanel(model->pending->inspection.package) ? Text("Allows the effect controls to report preset selections.") : View{},
         Flow {
+#if HPK_PLATFORM_IOS
+          Button("Approve effect").With(Enabled(ready)).OnClick(install),
+#else
           Button("Run in worker").With(Enabled(can_install(ExecutionMode::WorkerProcess)))
               .OnClick([=] { install(ExecutionMode::WorkerProcess); }),
           Button("Run in app").With(Enabled(can_install(ExecutionMode::InProcess)))
               .OnClick([=] { install(ExecutionMode::InProcess); }),
+#endif
           Button("Cancel").With(Enabled(ready)).OnClick([=] {
             state.Update([](StudioState& value) { value.pending.reset(); });
           }),
@@ -463,7 +546,13 @@ View StudioContent() {
               if (selected && !state->busy) state.Update([&](StudioState& value) { value.selected = index; });
             }).With(Enabled(ready)).Key(index);
           }),
-        }.With(Spacing(8.0F)) : Text("Install an effect from a folder containing plugin.json.")
+        }.With(Spacing(8.0F)) : Text(
+#if HPK_PLATFORM_IOS
+            "Enable an App Extension, refresh the list, and select it to approve."
+#else
+            "Install an effect from a folder containing plugin.json."
+#endif
+            )
             .With(Foreground(colors.on_surface_variant)),
         active ? Text::Format("{} · {}", active->extension.PluginId(),
             active->mode == ExecutionMode::InProcess ? "In process" : "Worker process")

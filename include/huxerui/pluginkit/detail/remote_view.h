@@ -72,21 +72,34 @@ public:
     try {
       if (mount->closed_) co_return;
       target->Check();
+#if HPK_PLATFORM_IOS
+      auto endpoint = std::make_shared<IOSRenderEndpoint>();
+      mount->grants_->render_endpoint = endpoint;
+      auto request = std::move(arguments);
+#else
       mount->listener_.emplace(remote_render::LocalRenderListener::Create());
       Writer writer;
       writer.Array(2);
       writer.Text(mount->listener_->Address());
       writer.Blob(arguments);
+      auto request = std::move(writer).Finish();
+#endif
       // The command channel registers the view and tells the worker where to connect for rendering.
       mount->bootstrapping_ = true;
-      const auto reply = co_await target->OpenWorkerView(operation, std::move(writer).Finish(), mount->grants_);
+      const auto reply = co_await target->OpenWorkerView(operation, std::move(request), mount->grants_);
       mount->bootstrapping_ = false;
       if (mount->closed_) co_return;
       if (!reply.empty()) throw Error(ErrorCode::Protocol, "The render connection returned unexpected bytes");
+#if HPK_PLATFORM_IOS
+      auto streams = remote_render::AdoptRenderSocket(endpoint->TakeLocal());
+      // Separately signed extensions can always use byte frames without shared-memory access.
+      streams.shared_frames.reset();
+#else
       // Accept retains its own listener endpoint during the transfer.
       auto streams = co_await mount->listener_->Accept();
       if (mount->closed_) co_return;
       mount->listener_.reset();
+#endif
       mount->client_.emplace(remote_render::RenderClient::Connect(std::move(streams)));
       remote_render::RenderOptions options;
       options.viewport.pixel_scale = mount->configuration_.display_scale;
@@ -182,9 +195,18 @@ public:
 
 using RemoteViewFactory = std::function<View(std::shared_ptr<ViewEndpoint>)>;
 
+#if HPK_PLATFORM_IOS
+int TakeIOSRenderSocket(std::string_view address);
+#endif
+
 inline Task<void> AttachRemoteExtensionView(HostInvocation invocation, std::uint32_t callback_scope,
                                             std::string address, RemoteViewFactory factory) {
+#if HPK_PLATFORM_IOS
+  auto streams = remote_render::AdoptRenderSocket(TakeIOSRenderSocket(address));
+  streams.shared_frames.reset();
+#else
   auto streams = co_await remote_render::ConnectLocalRender(std::move(address));
+#endif
   auto connection = std::make_unique<WorkerViewConnection>();
   auto endpoint = std::make_shared<WorkerViewEndpoint>();
   connection->server.emplace(remote_render::RenderServer::Attach(UseApplication(),
@@ -200,6 +222,7 @@ inline Task<void> AttachRemoteExtensionView(HostInvocation invocation, std::uint
       WorkerViewConnection::Release, WorkerViewConnection::IsOpen, &endpoint->invocation.id);
   if (status) throw Error(static_cast<ErrorCode>(status), "The worker could not retain the plugin view");
   (void)connection.release();
+  co_return;
 }
 
 } // namespace huxerui::pluginkit::detail

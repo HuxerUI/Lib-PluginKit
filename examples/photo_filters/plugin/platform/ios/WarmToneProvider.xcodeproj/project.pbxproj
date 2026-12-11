@@ -1,0 +1,276 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		000000000000000000000101 /* WarmToneProvider.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000201 /* WarmToneProvider.swift */;
+		};
+		000000000000000000000102 /* WarmToneExtension.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000202 /* WarmToneExtension.swift */;
+		};
+		000000000000000000000103 /* PluginKit in Frameworks */ = {
+			isa = PBXBuildFile;
+			productRef = 000000000000000000000901 /* PluginKit */;
+		};
+		000000000000000000000104 /* WarmToneExtension.appex in Embed ExtensionKit Extensions */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000207 /* WarmToneExtension.appex */;
+			settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); };
+		};
+
+		000000000000000000000201 /* WarmToneProvider.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = App/WarmToneProvider.swift;
+			sourceTree = "<group>";
+		};
+		000000000000000000000202 /* WarmToneExtension.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = Extension/WarmToneExtension.swift;
+			sourceTree = "<group>";
+		};
+		000000000000000000000203 /* WarmToneBridge.h */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.c.h;
+			path = Extension/WarmToneBridge.h;
+			sourceTree = "<group>";
+		};
+		000000000000000000000204 /* Base.xcconfig */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = Config/Base.xcconfig;
+			sourceTree = "<group>";
+		};
+		000000000000000000000205 /* Extension.xcconfig */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = Config/Extension.xcconfig;
+			sourceTree = "<group>";
+		};
+		000000000000000000000206 /* WarmToneProvider.app */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = WarmToneProvider.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		000000000000000000000207 /* WarmToneExtension.appex */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.extensionkit-extension;
+			includeInIndex = 0;
+			path = WarmToneExtension.appex;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+
+		000000000000000000000301 /* Provider Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (000000000000000000000101 /* WarmToneProvider.swift in Sources */, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000302 /* Extension Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (000000000000000000000102 /* WarmToneExtension.swift in Sources */, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000303 /* Extension Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (000000000000000000000103 /* PluginKit in Frameworks */, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000304 /* Build HuxerUI Core */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			name = "Build HuxerUI Core";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"$PROJECT_DIR/Scripts/build_huxerui_core.sh\"\n";
+		};
+		000000000000000000000305 /* Stage Resources */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			name = "Stage Resources";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"$PROJECT_DIR/Scripts/stage_huxerui_resources.sh\"\n";
+		};
+		000000000000000000000306 /* Embed ExtensionKit Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(EXTENSIONS_FOLDER_PATH)";
+			dstSubfolderSpec = 16;
+			files = (000000000000000000000104 /* WarmToneExtension.appex in Embed ExtensionKit Extensions */, );
+			name = "Embed ExtensionKit Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		000000000000000000000400 /* Main group */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000201 /* WarmToneProvider.swift */,
+				000000000000000000000202 /* WarmToneExtension.swift */,
+				000000000000000000000203 /* WarmToneBridge.h */,
+				000000000000000000000204 /* Base.xcconfig */,
+				000000000000000000000205 /* Extension.xcconfig */,
+				000000000000000000000401 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		000000000000000000000401 /* Products */ = {
+			isa = PBXGroup;
+			children = (000000000000000000000206, 000000000000000000000207, );
+			name = Products;
+			sourceTree = "<group>";
+		};
+
+		000000000000000000000500 /* WarmToneProvider */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 000000000000000000000702;
+			buildPhases = (000000000000000000000301, 000000000000000000000306, );
+			buildRules = ();
+			dependencies = (000000000000000000000502, );
+			name = WarmToneProvider;
+			productName = WarmToneProvider;
+			productReference = 000000000000000000000206;
+			productType = "com.apple.product-type.application";
+		};
+		000000000000000000000501 /* WarmToneExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 000000000000000000000703;
+			buildPhases = (
+				000000000000000000000304 /* Build HuxerUI Core */,
+				000000000000000000000302 /* Extension Sources */,
+				000000000000000000000303 /* Extension Frameworks */,
+				000000000000000000000305 /* Stage Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = WarmToneExtension;
+			packageProductDependencies = (000000000000000000000901 /* PluginKit */, );
+			productName = WarmToneExtension;
+			productReference = 000000000000000000000207;
+			productType = "com.apple.product-type.extensionkit-extension";
+		};
+		000000000000000000000502 /* WarmToneExtension dependency */ = {
+			isa = PBXTargetDependency;
+			target = 000000000000000000000501;
+			targetProxy = 000000000000000000000503;
+		};
+		000000000000000000000503 /* WarmToneExtension proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 000000000000000000000600;
+			proxyType = 1;
+			remoteGlobalIDString = 000000000000000000000501;
+			remoteInfo = WarmToneExtension;
+		};
+
+		000000000000000000000600 /* Project object */ = {
+			isa = PBXProject;
+			attributes = { BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 2600; };
+			buildConfigurationList = 000000000000000000000701;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base, );
+			mainGroup = 000000000000000000000400;
+			packageReferences = (000000000000000000000900 /* PluginKit */, );
+			productRefGroup = 000000000000000000000401;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (000000000000000000000500, 000000000000000000000501, );
+		};
+
+		000000000000000000000701 /* Project configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (000000000000000000000801, 000000000000000000000802, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000702 /* Provider configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (000000000000000000000803, 000000000000000000000804, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000703 /* Extension configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (000000000000000000000805, 000000000000000000000806, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000801 /* Project Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = { CLANG_ENABLE_MODULES = YES; SDKROOT = iphoneos; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; };
+			name = Debug;
+		};
+		000000000000000000000802 /* Project Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = { CLANG_ENABLE_MODULES = YES; SDKROOT = iphoneos; };
+			name = Release;
+		};
+		000000000000000000000803 /* Provider Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 000000000000000000000204;
+			buildSettings = {
+				INFOPLIST_KEY_CFBundleDisplayName = "Warm Tone Provider";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = org.huxerui.lib.pluginkit.warmtone;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		000000000000000000000804 /* Provider Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 000000000000000000000204;
+			buildSettings = {
+				INFOPLIST_KEY_CFBundleDisplayName = "Warm Tone Provider";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = org.huxerui.lib.pluginkit.warmtone;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		000000000000000000000805 /* Extension Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 000000000000000000000205;
+			buildSettings = {
+				INFOPLIST_KEY_CFBundleDisplayName = "Warm Tone";
+				PRODUCT_BUNDLE_IDENTIFIER = org.huxerui.lib.pluginkit.warmtone.effect;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		000000000000000000000806 /* Extension Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 000000000000000000000205;
+			buildSettings = {
+				INFOPLIST_KEY_CFBundleDisplayName = "Warm Tone";
+				PRODUCT_BUNDLE_IDENTIFIER = org.huxerui.lib.pluginkit.warmtone.effect;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+
+		000000000000000000000900 /* PluginKit */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../../../../platform/ios/PluginKit;
+		};
+		000000000000000000000901 /* PluginKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 000000000000000000000900 /* PluginKit */;
+			productName = PluginKit;
+		};
+	};
+	rootObject = 000000000000000000000600 /* Project object */;
+}

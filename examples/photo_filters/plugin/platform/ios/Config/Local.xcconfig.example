@@ -1,0 +1,3 @@
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+HUXERUI_HOME = /absolute/path/to/iOS/SDK
+PHOTO_STUDIO_SDK = /absolute/path/to/Photo/Studio/build/sdk

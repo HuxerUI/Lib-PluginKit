@@ -105,7 +105,7 @@ private:
   static void Retire(RemoteInstance instance) {
     std::thread([instance = std::move(instance)] {
       try {
-        if (instance.worker->Pid()) {
+        if (instance.worker->Connected()) {
           instance.worker->Request({static_cast<std::uint32_t>(Command::Close), instance.id, 0, {}}, DefaultTimeout);
         }
       } catch (const Error& error) {
@@ -143,7 +143,7 @@ private:
       lock.lock();
       if (released_ || admission_.stop_requested()) {
         lock.unlock();
-        if (created.worker->Pid()) {
+        if (created.worker->Connected()) {
           try {
             Retire(created);
           } catch (...) {
@@ -185,6 +185,24 @@ private:
     const auto deadline = std::chrono::steady_clock::now() + timeout_;
     const auto instance = EnsureInstance(deadline, synchronous, stop);
     if (released_ || admission_.stop_requested()) throw Closed();
+#if HPK_PLATFORM_IOS
+    struct PendingRender {
+      Worker& worker;
+      std::uint64_t token = 0;
+      ~PendingRender() { if (token) worker.CloseRenderEndpoint(token); }
+    } render{*instance.worker};
+    if (view_grants) {
+      auto& endpoint = *view_grants->render_endpoint;
+      render.token = instance.worker->OpenRenderEndpoint(endpoint.Peer(), deadline, stop);
+      endpoint.ClosePeer();
+      // The existing View invocation carries the one-shot XPC endpoint token in place of a socket pathname.
+      Writer endpoint_request;
+      endpoint_request.Array(2);
+      endpoint_request.Text(std::to_string(render.token));
+      endpoint_request.Blob(request);
+      request = std::move(endpoint_request).Finish();
+    }
+#endif
     if (view_grants) {
       Writer writer;
       writer.Array(2);

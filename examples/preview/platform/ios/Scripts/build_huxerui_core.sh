@@ -20,3 +20,4 @@ cmake -S "$HUXERUI_PROJECT_ROOT" -B "$HUXERUI_CORE_BUILD_DIR" \
   -DHUXERUI_BUILD_EXAMPLES=OFF \
   -DHUXERUI_BUILD_CLI=OFF
 cmake --build "$HUXERUI_CORE_BUILD_DIR" --target example_lib_plugin_kit_huxerui_ios_core --parallel
+printf 'Photo Studio plugin SDK: %s\n' "$HUXERUI_CORE_BUILD_DIR/sdk"

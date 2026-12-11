@@ -355,6 +355,10 @@ void Worker::Abort(const Error& error) noexcept {
   Stop();
 }
 
+#if !HPK_PLATFORM_IOS
+bool Worker::Connected() const noexcept { return Pid().has_value(); }
+#endif
+
 void Worker::Activate(Deadline deadline, std::stop_token stop, bool started, bool wait_for_slot) {
   Request({static_cast<std::uint32_t>(Command::Activate), 0, 0, {}}, deadline, stop, wait_for_slot, {}, started);
 }
@@ -402,7 +406,7 @@ Frame Worker::Request(Frame request, Deadline deadline, std::stop_token stop, bo
   invocation_cancel_ = std::stop_source{};
 #endif
   if (!active_) throw Error(ErrorCode::Closed, "The plugin generation is closed");
-  if (!Pid()) {
+  if (!Connected()) {
     run_->Disconnected();
     Stop();
     throw Error(ErrorCode::WorkerExited, "The plugin worker exited");

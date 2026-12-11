@@ -1,4 +1,4 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.2
 
 import PackageDescription
 
@@ -14,6 +14,8 @@ let package = Package(
         ),
     ],
     targets: [
-        .target(name: "PluginKit"),
-    ]
+        .target(name: "PluginKitBridge"),
+        .target(name: "PluginKit", dependencies: ["PluginKitBridge"]),
+    ],
+    swiftLanguageModes: [.v5]
 )

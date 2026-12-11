@@ -8,6 +8,7 @@
 /// use the same C++ SDK and active HuxerUI application as the host.
 
 #include <huxerui/pluginkit/detail/extension.h>
+#include <huxerui/pluginkit/detail/platform.h>
 
 #include <huxerui/file.h>
 #include <huxerui/resource.h>
@@ -26,6 +27,10 @@ namespace huxerui::pluginkit {
 /// PluginManager starts workers on demand. A package's execution mode is selected at installation.
 class RuntimeDesc {
 public:
+#if HPK_PLATFORM_IOS
+  /// @brief Uses externally installed iOS 26 App Extensions through the native PluginKit bridge.
+  static RuntimeDesc IOS();
+#else
   /// @brief Uses the four private Android Service processes registered in the host APK.
   /// Several packages can share a process. A process failure closes all its package activations.
   static RuntimeDesc Android();
@@ -33,22 +38,48 @@ public:
   /// @brief Uses the deployed hpk-worker executable on Windows, macOS, or Linux.
   /// @param executable Worker path. PluginManager resolves relative paths when constructed.
   static RuntimeDesc Executable(const File& executable);
+#endif
 
 private:
+#if HPK_PLATFORM_IOS
+  RuntimeDesc() = default;
+#else
   explicit RuntimeDesc(std::optional<File> executable);
   std::optional<File> executable_;
   friend class PluginManager;
+#endif
 };
+
+#if HPK_PLATFORM_IOS
+/// @brief An App Extension made available to this app by iOS.
+/// @see PluginManager::ListSystemExtensions()
+class SystemExtensionCandidate {
+public:
+  /// @brief Bundle identifier reported by ExtensionFoundation for this extension.
+  std::string_view BundleIdentifier() const noexcept { return bundle_id_; }
+  /// @brief Localized name supplied by the operating system for display in the picker.
+  std::string_view DisplayName() const noexcept { return name_; }
+
+private:
+  SystemExtensionCandidate(std::string bundle_id, std::string name)
+      : bundle_id_(std::move(bundle_id)), name_(std::move(name)) {}
+  std::string bundle_id_;
+  std::string name_;
+  friend class PluginManager;
+};
+#endif
 
 /// @brief Default time budget for a managed extension call, including time spent queued.
 inline constexpr auto DefaultTimeout = std::chrono::milliseconds(5000);
 
 /// @brief The exact payload and container the host approved after inspection.
 struct PackageApproval {
-  /// Digest of the directory package for the current process ABI.
+  /// Digest of the directory package or the verified system extension release.
   std::string digest;
+#if !HPK_PLATFORM_IOS
   /// Digest of the full ZIP, including any files added by the publisher. Empty for directory sources.
   std::optional<std::string> bundle_digest;
+#endif
 
   /// Compares the full snapshot approval, including the container when present.
   friend bool operator==(const PackageApproval&, const PackageApproval&) = default;
@@ -58,8 +89,10 @@ struct PackageApproval {
 ///
 /// InstallPackage() persists the execution mode and service grants together with the approved digest.
 struct InstallOptions {
+#if !HPK_PLATFORM_IOS
   /// Approved execution mode, which must be declared by the package. Defaults to WorkerProcess.
   ExecutionMode mode = ExecutionMode::WorkerProcess;
+#endif
   /// Up to 64 distinct registered service contract IDs. An empty list grants no service access.
   /// Each service granted to a worker package must have generated bindings.
   std::vector<std::string> services;
@@ -234,11 +267,12 @@ private:
   std::vector<SettingIssue> issues_;
 };
 
-/// @brief Metadata, settings schema, and SHA-256 digest of the installable files in a directory package.
+/// @brief Metadata, settings schema, and SHA-256 digest of a plugin release.
 ///
-/// The digest covers plugin.json, the platform's plugin library, and every file under resources, if present.
-/// It hashes records sorted by relative UTF-8 path. Each record contains the path with forward slashes,
+/// Directory packages hash plugin.json, the plugin library, and files under resources. Records are
+/// sorted by relative UTF-8 path. Each record contains the path with forward slashes,
 /// one NUL byte, and the 64 lowercase hexadecimal SHA-256 digits of the file's exact bytes.
+/// On iOS the digest binds the system bundle identifier to the release description supplied by the App Extension.
 struct PackageInfo {
   /// Package identifier used as the catalog key.
   std::string id;
@@ -268,13 +302,18 @@ struct PackageVerification {
 struct PackageVerificationSource {
   /// Validated manifest and digest of the selected payload.
   const PackageInfo& package;
+#if HPK_PLATFORM_IOS
+  /// System identity of the extension that supplied the inspected release description.
+  const SystemExtensionCandidate& system_extension;
+#else
   /// Private copy of the directory package for the current ABI.
   const File& directory;
   /// Private copy of the exact ZIP bytes, if the source is a bundle.
   const std::optional<File>& bundle;
+#endif
 };
 
-/// @brief Synchronous host trust policy over a prepared, read-only package.
+/// @brief Synchronous host trust policy over an inspected release.
 /// Called on a background thread outside the manager mutex. Calls can overlap.
 /// Keep captured state thread-safe and use snapshot paths only until the callback returns.
 using PackageVerifier = std::function<PackageVerification(const PackageVerificationSource&)>;
@@ -285,8 +324,10 @@ struct PackageInspection {
   PackageInfo package;
   /// The target selected for this process.
   std::string target;
+#if !HPK_PLATFORM_IOS
   /// Platforms and ABIs listed by the bundle. Empty for a directory source.
   std::vector<std::string> bundle_targets;
+#endif
   /// Host verifier decision, absent when no verifier was registered.
   std::optional<PackageVerification> verification;
   /// Exact snapshot to approve. Absent when verification rejects the package.
@@ -611,6 +652,27 @@ public:
   /// @throws Error With Closed after shutdown or ReentrantCall from a host callback.
   void SetPackageVerifier(PackageVerifier verifier);
 
+#if HPK_PLATFORM_IOS
+  /// @brief Lists matching App Extensions that the user has enabled in the system browser.
+  /// @return Snapshot of system candidates, including extensions not registered in this profile.
+  std::vector<SystemExtensionCandidate> ListSystemExtensions() const;
+
+  /// @brief Inspects the release advertised by a system extension before its plugin activation.
+  /// @param source Candidate from ListSystemExtensions(). It must still be available when awaited.
+  /// @return The manifest, verifier decision, and approval for an accepted release.
+  Task<PackageInspection> InspectPackage(SystemExtensionCandidate source);
+
+  /// @brief Registers an approved system extension and its services in this profile.
+  /// @param source The system candidate used for inspection.
+  /// @param approval The approved release of that candidate.
+  /// @param options Host services granted to the extension. Execution uses its system process.
+  Task<void> InstallPackage(SystemExtensionCandidate source, PackageApproval approval, InstallOptions options = {});
+
+  /// @brief Adopts a new approved release of an extension already updated through iOS.
+  /// @param source The candidate for the same system extension.
+  /// @param approval The installed digest, inspected replacement, and complete service grants.
+  Task<UpgradeStatus> UpgradePackage(SystemExtensionCandidate source, UpgradeApproval approval);
+#else
   /// @brief Inspects a local directory or bundle before any plugin code runs.
   /// @param source Local directory or ZIP bundle to snapshot when the Task runs. A bundle is recognized
   /// by its contents and can have any filename suffix.
@@ -650,11 +712,14 @@ public:
   /// NotFound for an uninstalled plugin, Busy for a concurrent change, or the validation or I/O failure
   /// that prevented commit.
   Task<UpgradeStatus> UpgradePackage(File source, UpgradeApproval approval);
+#endif
 
   /// @brief Removes an installed plugin, its service grants, and any pending upgrade.
   ///
   /// Release handles that borrow native interfaces before awaiting uninstall. Loaded in-process libraries
   /// can remain mapped until host exit. The default policy preserves data and saved settings for a later install.
+  /// On iOS, Delete clears the saved settings and retires the data directory for this profile. The
+  /// provider's app controls physical deletion in its container.
   /// @param plugin_id Installed plugin identifier.
   /// @param expected_digest Digest of the installed snapshot being removed.
   /// @param data Policy for the plugin's current data directory and saved settings.
@@ -669,6 +734,7 @@ public:
   /// Await after registering extension points and host services and before creating extensions. A failed
   /// candidate leaves the previous snapshot selected. If the candidate was loaded in process, its
   /// library stays mapped and loading the previous snapshot requires another host process.
+  /// On iOS this returns an empty list because updates are installed by the system.
   /// @return Lazy Task yielding one result for each eligible pending change it attempted.
   /// @throws Error With Closed after shutdown or ReentrantCall from a host callback.
   Task<std::vector<PendingChangeResult>> ApplyPendingChanges();

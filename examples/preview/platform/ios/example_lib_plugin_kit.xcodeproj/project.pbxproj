@@ -22,6 +22,10 @@
 			isa = PBXBuildFile;
 			productRef = 000000000000000000000901 /* HuxerUILibraries */;
 		};
+		000000000000000000000105 /* PhotoStudioIOS.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000020B /* PhotoStudioIOS.swift */;
+		};
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -92,6 +96,12 @@
 			path = stage_huxerui_resources.sh;
 			sourceTree = "<group>";
 		};
+		00000000000000000000020B /* PhotoStudioIOS.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = PhotoStudioIOS.swift;
+			sourceTree = "<group>";
+		};
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -120,6 +130,7 @@
 			isa = PBXGroup;
 			children = (
 				000000000000000000000201 /* main.mm */,
+				00000000000000000000020B /* PhotoStudioIOS.swift */,
 				000000000000000000000202 /* Info.plist */,
 				000000000000000000000203 /* Assets.xcassets */,
 				000000000000000000000204 /* LaunchScreen.storyboard */,
@@ -262,6 +273,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				000000000000000000000101 /* main.mm in Sources */,
+				000000000000000000000105 /* PhotoStudioIOS.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

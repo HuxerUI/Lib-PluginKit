@@ -71,16 +71,6 @@ std::string SnapshotBundle(const fs::path& source, const fs::path& destination) 
 
 } // namespace
 
-PackageStaging::PackageStaging(const fs::path& parent, std::string_view prefix)
-    : path_(parent / (std::string(prefix) + NewToken())) {
-  if (!fs::create_directory(path_)) throw Error(ErrorCode::Io, "Cannot create private package staging directory");
-}
-
-PackageStaging::~PackageStaging() {
-  std::error_code error;
-  fs::remove_all(path_, error);
-}
-
 std::string BundleTargetPath(std::string_view target) { return "targets/" + std::string(target); }
 
 std::string EncodeBundleIndex(const BundleIndex& index) {

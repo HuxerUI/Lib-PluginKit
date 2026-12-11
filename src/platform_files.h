@@ -1,5 +1,7 @@
 #pragma once
 
+#include <huxerui/pluginkit/detail/platform.h>
+
 #if defined(_WIN32)
 #include "win32.h"
 #else
@@ -20,6 +22,9 @@ inline constexpr char PackageTarget[] = "android-arm64-v8a";
 inline constexpr char PackageTarget[] = "android-x86_64";
 #endif
 inline constexpr char ModuleName[] = "plugin.so";
+#elif HPK_PLATFORM_IOS
+inline constexpr char PackageTarget[] = "ios-arm64";
+inline constexpr char ModuleName[] = "";
 #elif defined(__APPLE__)
 #if defined(__x86_64__)
 inline constexpr char PackageTarget[] = "macos-x86_64";

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "plugin_module.h"
+#if HPK_PLATFORM_IOS
+#include "digest.h"
+#endif
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -312,8 +315,16 @@ inline constexpr hpk_host_v1 HostCallbacks{CallHost, CallStream, RetainView};
 
 class Server {
 public:
+#if HPK_PLATFORM_IOS
+  Server(const hpk_plugin_v1& binding, std::filesystem::path bundle, std::filesystem::path data,
+         ViewCallbackChannel& view_callbacks)
+      : path_(std::move(bundle)), view_callbacks_(view_callbacks), static_binding_(binding), data_(std::move(data)) {}
+
+  void Retire() { Shutdown(); }
+#else
   explicit Server(std::filesystem::path path, ViewCallbackChannel& view_callbacks, int module_fd = -1)
       : path_(std::move(path)), module_fd_(module_fd), view_callbacks_(view_callbacks) {}
+#endif
 
   std::optional<Frame> Dispatch(ServiceChannel& channel) {
     application_thread = true;
@@ -389,14 +400,34 @@ private:
   }
 
   void Activate(const PluginStartup& startup) {
+#if HPK_PLATFORM_IOS
+    // The host sends a profile-local key. Only the extension supplies paths in its own container.
+    const auto& key = startup.data_directory;
+    if (key.size() < 66 || key.size() > 255 || !IsDigest(std::string_view(key).substr(0, 64)) ||
+        key[64] != '-' || !IsId(std::string_view(key).substr(65))) {
+      throw Error(ErrorCode::Protocol, "Invalid iOS plugin data key");
+    }
+    auto local = startup;
+    local.bundle_directory = PathText(path_);
+    local.data_directory = PathText(data_ / key);
+    const auto& binding = static_binding_;
+    activation_ = ActivatePlugin(binding, local, HPK_WORKER_PROCESS);
+#else
     const auto& binding = LoadPluginModule(path_, module_fd_);
     activation_ = ActivatePlugin(binding, startup, HPK_WORKER_PROCESS);
+#endif
     binding_ = &binding;
   }
 
   std::filesystem::path path_;
+#if !HPK_PLATFORM_IOS
   int module_fd_ = -1;
+#endif
   ViewCallbackChannel& view_callbacks_;
+#if HPK_PLATFORM_IOS
+  const hpk_plugin_v1& static_binding_;
+  std::filesystem::path data_;
+#endif
   const hpk_plugin_v1* binding_ = nullptr;
   void* activation_ = nullptr;
   std::unordered_map<std::uint32_t, Instance> instances_;
@@ -424,11 +455,27 @@ void Exchange(Read& read, Write& write, const TaskScope& tasks, Server& server) 
 
     for (;;) {
       auto message = channel->Receive();
+#if HPK_PLATFORM_IOS
+      try {
+#endif
       WriteFrame(write, message.frame);
       if (message.frame.kind == FrameKind::Reply) break;
       const auto reply = ReadFrame(read);
       channel->CompleteCallback();
       CompleteCallback(message, reply);
+#if HPK_PLATFORM_IOS
+      } catch (...) {
+        // A system extension can outlive its connection. Drain the dispatch before retiring its instances.
+        while (message.frame.kind != FrameKind::Reply) {
+          channel->CompleteCallback();
+          const auto status = message.frame.kind == FrameKind::StreamCall
+              ? 1u + static_cast<std::uint32_t>(IoErrorCode::Io) : static_cast<std::uint32_t>(ErrorCode::Closed);
+          message.complete(message.user, status, {});
+          message = channel->Receive();
+        }
+        throw;
+      }
+#endif
     }
     if (channel->request.code == static_cast<std::uint32_t>(Command::Shutdown)) return;
   }

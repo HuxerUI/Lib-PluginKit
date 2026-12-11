@@ -20,9 +20,14 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(host_entry platform/linux/main.cpp)
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     set(host_entry platform/macos/main.cpp)
+elseif (IOS)
+    set(host_entry src/photo_studio_ios.cpp)
+endif ()
+if (NOT IOS)
+    list(APPEND host_entry src/csv_host.cpp)
 endif ()
 huxerui_add_app(example_lib_plugin_kit
-    SOURCES src/csv_host.cpp src/photo_studio.cpp ${host_entry}
+    SOURCES src/photo_studio.cpp ${host_entry}
     RESOURCES resources RESOURCE_NAMESPACE photo_studio_assets
     ${HUXERUI_APP_RESOURCE_OUTPUT_ARGUMENTS}
     BUNDLE_NAME "Lib-PluginKit Preview"
@@ -43,6 +48,11 @@ if (HUXERUI_LIBRARY_GRAPH_ONLY)
 endif ()
 if (NOT HPK_BUILD_GENERATOR)
     message(FATAL_ERROR "The PluginKit preview requires HPK_BUILD_GENERATOR=ON")
+endif ()
+if (IOS)
+    target_link_libraries(example_lib_plugin_kit PRIVATE nlohmann_json::nlohmann_json)
+    huxerui_configure_project_app(example_lib_plugin_kit)
+    return()
 endif ()
 set(csv_framework_includes "$<TARGET_PROPERTY:HuxerUI::huxerui,INTERFACE_INCLUDE_DIRECTORIES>")
 get_property(csv_clang_options TARGET example_lib_plugin_kit PROPERTY HPK_CLANG_OPTIONS)

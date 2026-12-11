@@ -1,6 +1,6 @@
 #pragma once
 
-#include "platform_files.h"
+#include "package_staging.h"
 
 #include <huxerui/archive.h>
 
@@ -21,20 +21,6 @@ struct BundleSnapshot {
   File file;
   std::string digest;
   BundleIndex index;
-};
-
-/// Private working tree that discards complete and partial extraction on scope exit.
-class PackageStaging {
-public:
-  PackageStaging(const std::filesystem::path& parent, std::string_view prefix);
-  ~PackageStaging();
-  PackageStaging(const PackageStaging&) = delete;
-  PackageStaging& operator=(const PackageStaging&) = delete;
-
-  const std::filesystem::path& Path() const { return path_; }
-
-private:
-  std::filesystem::path path_;
 };
 
 std::string BundleTargetPath(std::string_view target);

@@ -4,6 +4,7 @@
 /// @brief Execution modes and shared implementation of typed extension and service handles.
 
 #include <huxerui/pluginkit/detail/streams.h>
+#include <huxerui/pluginkit/detail/platform.h>
 
 #include <functional>
 #include <tuple>
@@ -66,6 +67,25 @@ public:
   virtual void Close() noexcept = 0;
 };
 
+#if HPK_PLATFORM_IOS
+/// Owns the connected sockets until XPC and RemoteRender take their respective endpoints.
+class IOSRenderEndpoint {
+public:
+  IOSRenderEndpoint();
+  ~IOSRenderEndpoint();
+  IOSRenderEndpoint(const IOSRenderEndpoint&) = delete;
+  IOSRenderEndpoint& operator=(const IOSRenderEndpoint&) = delete;
+
+  int TakeLocal() noexcept;
+  int Peer() const noexcept { return peer_; }
+  void ClosePeer() noexcept;
+
+private:
+  int local_ = -1;
+  int peer_ = -1;
+};
+#endif
+
 /// Owns the callback grants and cancellation signal for a single worker view mount.
 struct ViewCallbackGrants {
   explicit ViewCallbackGrants(std::shared_ptr<CallGrants> grants)
@@ -81,6 +101,9 @@ struct ViewCallbackGrants {
 
   const std::shared_ptr<CallGrants> grants;
   std::stop_source stop;
+#if HPK_PLATFORM_IOS
+  std::shared_ptr<IOSRenderEndpoint> render_endpoint;
+#endif
 };
 
 class ExtensionTarget {
