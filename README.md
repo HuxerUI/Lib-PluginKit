@@ -20,9 +20,9 @@ Worker execution provides process fault isolation for trusted plugins. Workers r
 
 HuxerUI can select both macOS slices for a universal app build from a source SDK and universal dependencies. Each PluginKit v1 package targets one ABI.
 
-Build with CMake 3.24 or newer and a C++20 toolchain. On desktop, use a shared HuxerUI SDK that provides `Resources::OpenPackage()` and the callback-backed synchronous and asynchronous stream factories. Use a HuxerUI CLI with `--config` support for the CLI build and packaging commands. Build the host, worker, and plugins against the matching SDK and build configuration. Set `HUXERUI_HOME` to the installed SDK prefix or expose it through CMake's package search. In-process plugins also share the host's C++ ABI and active HuxerUI application. PluginKit's ABI and worker protocol are v1.
+Build with CMake 3.24 or newer and a C++20 toolchain. On desktop, use a shared HuxerUI SDK that provides `Resources::OpenPackage()` and the callback-backed stream factories. Use a HuxerUI CLI with `--config` support. Build the host, worker, and plugins against the same SDK, ABI, and build configuration. Set `HUXERUI_HOME` to the installed SDK prefix or expose it through CMake's package search. In-process plugins also share the host's active HuxerUI application. PluginKit's ABI and worker protocol are v1.
 
-The `hpk` SDK generator needs Clang, libclang, and the `clang-c` headers. Set `HPK_LLVM_ROOT` to the LLVM prefix if CMake cannot find Clang on `PATH`. On Windows use the x64 Visual Studio developer shell for standalone CMake builds. If Ninja has trouble tracking headers with localized MSVC output, run `chcp 65001` and configure a fresh build directory. On Linux install the OpenSSL development files and, for SDK generation, `clang` and `libclang-dev`. On macOS use a toolchain with C++20 `<stop_token>` support and an LLVM installation for SDK generation.
+Use an x64 Visual Studio developer shell for standalone Windows CMake builds, a toolchain with C++20 `<stop_token>` support on macOS, and the OpenSSL development files on Linux.
 
 | Where | Include |
 | --- | --- |
@@ -69,15 +69,18 @@ inline constexpr pluginkit::ExtensionPoint<TextFormatter> Formatters{
 
 ### Add PluginKit to the host build
 
-In the host's existing desktop HuxerUI project, select the shared SDK before creating the application target. For an installed SDK, use `find_package(HuxerUI CONFIG REQUIRED COMPONENTS shared)`. With the SDK built from source, enable the shared build and disable the static build for this application. The following example assumes the app target is `viewer` and the Lib-PluginKit checkout is at `third_party/Lib-PluginKit`.
+In the host's existing desktop HuxerUI project, select the shared SDK before creating the application target. For an installed SDK, use `find_package(HuxerUI CONFIG REQUIRED COMPONENTS shared)`. With a source SDK, enable the shared build and disable the static build for this app. The following example adds PluginKit to an existing `viewer` target and pins a commit that includes the prebuilt host tools.
 
 ```cmake
-set(kit_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Lib-PluginKit")
-huxerui_use_library(viewer TARGET HuxerUI::PluginKit PATH "${kit_dir}")
+huxerui_use_library(viewer TARGET HuxerUI::PluginKit
+    URL "https://github.com/HuxerUI/Lib-PluginKit.git"
+    COMMIT "717625d9a3bc2b123861fa8080d3f815df55cab7")
 
 hpk_add_sdk(viewer HEADERS sdk)
 hpk_use_worker(viewer)
 ```
+
+For a local checkout, replace `URL` and `COMMIT` with `PATH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Lib-PluginKit"`. Both forms can [use the prebuilt host tool](#use-the-prebuilt-host-tool).
 
 Building `viewer` also builds `viewer-plugin-sdk`. `HEADERS` accepts files and directories at any depth under the publication base. Directory entries recursively select `.h`, `.hh`, `.hpp`, and `.hxx` files. A file entry selects that file. Relative inputs resolve from the current CMake source directory. Repeated selections of the same file are deduplicated.
 
@@ -97,6 +100,16 @@ Distribute `plugin-sdk/viewer/Release` from the host build directory for a Relea
 For an app consuming a pre-generated SDK, add its include directory. A build that only publishes native headers or consumes pre-generated bindings can set `HPK_BUILD_GENERATOR=OFF`. Call `hpk_use_worker()` for worker support. It stages `hpk-worker` beside the executable in the build tree and registers it and the shared HuxerUI runtime for app packaging. On macOS, apply the app's signing and Library Validation policy to the process that loads the plugin.
 
 For in-process-only interfaces, select the header through `HEADERS` and provide `Contract<T>::Info` in the shared SDK. Give it a contract ID, positive version, and a 64-character lowercase hexadecimal fingerprint. Use the same `ExtensionPoint<T>` and `BindExtension` APIs. These interfaces can use native C++ signatures and need a virtual destructor. Publish such packages with `"execution_modes": ["in_process"]`.
+
+### Use the prebuilt host tool
+
+CMake automatically uses the `hpk` executable from `prebuilt/hpk/<host>/` when its source fingerprint matches the PluginKit checkout. The desktop manifest targets in the platform table are also the host directory names. Select the directory for the build machine, including when targeting Android. For shell commands, call the executable by path or add its directory to `PATH`. Windows names the executable `hpk.exe`. PluginKit and its worker still build against the application's target SDK.
+
+CMake builds `hpk` from source when it has no matching prebuilt executable. Set `HPK_HOST_TOOL` as a CMake cache or environment variable to use a particular executable, or set `HPK_USE_PREBUILT_HOST_TOOL=OFF` to build from source.
+
+`hpk gen` and `hpk abi` require LLVM 18 or newer with Clang, libclang, and the Clang resource headers. Add LLVM's `bin` directory to `PATH` or set `HPK_LLVM_ROOT` to the LLVM prefix. Building the generator from source also requires the `clang-c` development headers. On Windows, use a Clang version compatible with the installed MSVC headers. The prebuilt workflow verifies with LLVM 22.1.1. `hpk pack` and `hpk bundle` run without LLVM. The Linux prebuilt tools require desktop runtime libraries including GTK 4, libsoup, and OpenSSL.
+
+PluginKit's [prebuilt workflow](.github/workflows/prebuilt-hpk.yml) builds each `hpk` with the static SDK, verifies it, and commits the executables and fingerprints after successful default-branch builds.
 
 ## Build a plugin
 
@@ -173,7 +186,13 @@ Use `PluginKit.cmake` from the published SDK in the standalone plugin project. D
 cmake_minimum_required(VERSION 3.24)
 project(AsciiFormatter LANGUAGES CXX)
 
-find_package(HuxerUI CONFIG REQUIRED COMPONENTS shared HINTS "$ENV{HUXERUI_HOME}")
+set(HUXERUI_HOME "$ENV{HUXERUI_HOME}" CACHE PATH "HuxerUI SDK directory")
+if (ANDROID)
+    find_package(HuxerUI CONFIG REQUIRED COMPONENTS static HINTS "${HUXERUI_HOME}"
+        NO_CMAKE_FIND_ROOT_PATH)
+else ()
+    find_package(HuxerUI CONFIG REQUIRED COMPONENTS shared HINTS "${HUXERUI_HOME}")
+endif ()
 set(FORMATTER_SDK "$ENV{FORMATTER_SDK}" CACHE PATH "Published formatter SDK directory")
 include("${FORMATTER_SDK}/PluginKit.cmake")
 
@@ -181,34 +200,16 @@ add_library(ascii_formatter SHARED ascii_formatter.cpp)
 hpk_add_plugin(ascii_formatter MANIFEST plugin.json.in)
 ```
 
-### Use the prebuilt host tool
-
-A PluginKit checkout can include `prebuilt/hpk/<host>/hpk` (`hpk.exe` on Windows). Use the binary for the machine that runs the tool, including when cross-compiling plugins. The matrix covers Windows x86_64 MSVC, macOS arm64 and x86_64, and Linux x86_64 and aarch64.
-
-CMake uses the matching binary when its source fingerprint matches the checkout. Set `HPK_HOST_TOOL` as a CMake cache variable or environment variable to select another executable. Without a matching prebuilt tool, the project builds one from source. Set `HPK_USE_PREBUILT_HOST_TOOL=OFF` to exercise the source build. For command-line use, add the matching prebuilt directory to `PATH` or call the executable by path.
-
-The prebuilt tool links the HuxerUI code it uses statically. Its `gen` and `abi` commands load libclang and its resource headers from the installed LLVM toolchain. Install LLVM 18 or newer with the libclang development package and add its `bin` to `PATH`, or set `HPK_LLVM_ROOT` to the installation directory. On Windows, choose a Clang version supported by the installed MSVC headers. CI uses LLVM 22.1.1. `pack` and `bundle` run without loading LLVM. Linux runners need the SDK's desktop runtime dependencies, including GTK 4, libsoup, and OpenSSL. The worker and target ABI stamp continue to build with the host's configured HuxerUI SDK.
-
-The [prebuilt workflow](.github/workflows/prebuilt-hpk.yml) builds and verifies the tools on all five native runners when their inputs change. After a successful default-branch build it commits the raw executables and fingerprints under `prebuilt/hpk/`. The workflow uses an SDK version and checksum for each host from the [HuxerUI SDK release](https://github.com/HuxerUI/HuxerUI/releases/tag/v0.5.5). Updating the checked-in tools requires the workflow token to have write access to the default branch.
-
-To build and stage a prebuilt tool on its native architecture, set `HUXERUI_HOME` to an SDK with its static component and run:
-
-```sh
-cmake -S . -B build/hpk -DHPK_BUILD_PREBUILT=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build/hpk --config Release --target hpk
-cmake --install build/hpk --config Release --component hpk --prefix stage/hpk
-```
-
 ### Build the plugin directory
 
-Use `hpk pack` in a HuxerUI CMake project with the CLI platform files. Set `FORMATTER_SDK` to the absolute path of the published SDK in the example above. Add the matching prebuilt directory and `huxerui` to `PATH`, or build the `hpk` target from source. Set `HPK_ARCHIVE_SOURCE_DIR` to use a local Lib-Archive checkout that provides `ExtractEntries()`. Set `HPK_BUILD_GENERATOR=OFF` for a packaging-only build of `hpk`. On Windows, keep the HuxerUI DLL beside a source-built `hpk.exe` that uses the shared SDK.
+Use `hpk pack` in a HuxerUI CMake project with the CLI platform files. Set `FORMATTER_SDK` to the absolute path of the published SDK in the example above. The commands below assume `hpk` and `huxerui` are on `PATH`.
 
 ```sh
 hpk pack linux
 hpk pack windows --abi x86_64 --target ascii_formatter
 ```
 
-`hpk pack` calls `huxerui build` with the platform and build options you pass. It defaults to `--config release`. It scans the current build's package targets under `.huxerui/build/home-*/<platform-and-abi>/<build-configuration>/packages/<target>/<configuration>`. When the build produces several packages, use `--target` with the name passed to `hpk_add_plugin()`. Build one platform and ABI per package.
+`hpk pack` calls `huxerui build` with the requested platform and build options, defaulting to `--config release`. For Android it also completes the registered CMake package targets after the CLI build. It selects a package staged by the current build. When the build produces several packages, use `--target` with the name passed to `hpk_add_plugin()`. Build one platform and ABI per package.
 
 On success the last line of output is a JSON object with the absolute `path`, CMake `target`, package `id`, `version`, and SHA-256 `digest`. The tool validates the chosen directory and computes the same payload digest as `InspectPackage()`. It covers the manifest, the plugin library, and the contents and paths under `resources/`. Finish any signing that modifies the library before computing the digest.
 
@@ -242,9 +243,9 @@ The output is ZIP with a root `bundle.json`. Its version 1 fields are `schema_ve
 
 ### Build a release bundle in CI
 
-This GitHub Actions workflow uses the `ascii_formatter` target from the example above. It assumes the repository root is a HuxerUI project with the CLI platform files. Each self-hosted build runner needs `hpk`, `huxerui`, and Python on `PATH`, its platform toolchain, and the corresponding published `FORMATTER_SDK`. The Android runner also needs the Android SDK and NDK, and the project must have the Android integration below. The release runner only needs its local `hpk` and its runtime libraries. A standalone build of that tool can use `HPK_BUILD_GENERATOR=OFF`. [Self-hosted runner labels](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/use-in-a-workflow#using-default-labels-to-route-jobs)
+Save this as `.github/workflows/plugin-bundle.yml` in the plugin repository. It assumes the root is a HuxerUI CMake project with the CLI platform files and an `ascii_formatter` package target. Each build runner needs `huxerui`, Python, and the target toolchain. Set the repository variables named in the matrix to the absolute paths of the published Release SDKs for those targets. The Android runner also needs the Android SDK and NDK. The Linux release runner needs the prebuilt tool's runtime libraries.
 
-Save the workflow as `.github/workflows/plugin-bundle.yml` in the plugin repository. Each build job reads the package directory from the final JSON line of `hpk pack` and uploads it separately. The release job waits for the matrix, downloads the target directories, and uploads the combined `ascii-formatter.hpk` as the release artifact. [Upload artifacts](https://github.com/actions/upload-artifact#upload-an-entire-directory) · [Download artifacts](https://github.com/actions/download-artifact#download-all-artifacts)
+Each job checks out the pinned PluginKit commit to run its prebuilt tool. The build jobs upload the directories reported by `hpk pack`. The release job downloads them and uploads one combined bundle. Extend the matrix with more ABIs and select the `hpk` executable for each runner's own architecture. [Self-hosted runner labels](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/use-in-a-workflow#using-default-labels-to-route-jobs)
 
 ```yaml
 name: Plugin bundle
@@ -254,6 +255,9 @@ on:
   push:
     tags: ["v*"]
 
+env:
+  PLUGINKIT_COMMIT: 717625d9a3bc2b123861fa8080d3f815df55cab7
+
 jobs:
   pack:
     strategy:
@@ -262,32 +266,50 @@ jobs:
           - runner: [self-hosted, windows, x64]
             platform: windows
             abi: x86_64
+            hpk: windows-x86_64-msvc/hpk.exe
+            sdk: FORMATTER_SDK_WINDOWS_X86_64
           - runner: [self-hosted, macOS, ARM64]
             platform: macos
             abi: arm64
+            hpk: macos-arm64/hpk
+            sdk: FORMATTER_SDK_MACOS_ARM64
           - runner: [self-hosted, linux, x64]
             platform: linux
             abi: x86_64
+            hpk: linux-x86_64-gnu/hpk
+            sdk: FORMATTER_SDK_LINUX_X86_64
           - runner: [self-hosted, linux, x64]
             platform: android
             abi: arm64-v8a
+            hpk: linux-x86_64-gnu/hpk
+            sdk: FORMATTER_SDK_ANDROID_ARM64_V8A
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: HuxerUI/Lib-PluginKit
+          ref: ${{ env.PLUGINKIT_COMMIT }}
+          path: .pluginkit-tools
       - name: Build target package
         id: pack
         shell: python
         env:
           PACKAGE_PLATFORM: ${{ matrix.platform }}
           PACKAGE_ABI: ${{ matrix.abi }}
+          HPK_EXECUTABLE: ${{ matrix.hpk }}
+          FORMATTER_SDK: ${{ vars[matrix.sdk] }}
         run: |
           import json
           import os
           import subprocess
           import sys
+          from pathlib import Path
 
+          tools = Path(os.environ["GITHUB_WORKSPACE"]) / ".pluginkit-tools" / "prebuilt" / "hpk"
+          hpk = tools / os.environ["HPK_EXECUTABLE"]
           pack = subprocess.run(
-              ["hpk", "pack", os.environ["PACKAGE_PLATFORM"],
+              [str(hpk), "pack", os.environ["PACKAGE_PLATFORM"],
                "--abi", os.environ["PACKAGE_ABI"], "--config", "release",
                "--target", "ascii_formatter"],
               stdout=subprocess.PIPE,
@@ -310,6 +332,11 @@ jobs:
     needs: pack
     runs-on: [self-hosted, linux, x64]
     steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: HuxerUI/Lib-PluginKit
+          ref: ${{ env.PLUGINKIT_COMMIT }}
+          path: .pluginkit-tools
       - uses: actions/download-artifact@v8
         with:
           pattern: package-*
@@ -318,7 +345,8 @@ jobs:
 
       - name: Combine target packages
         run: >
-          hpk bundle "$RUNNER_TEMP/plugin-package-inputs"
+          "$GITHUB_WORKSPACE/.pluginkit-tools/prebuilt/hpk/linux-x86_64-gnu/hpk"
+          bundle "$RUNNER_TEMP/plugin-package-inputs"
           --output "$RUNNER_TEMP/plugin-release/ascii-formatter.hpk"
 
       - uses: actions/upload-artifact@v7
@@ -359,7 +387,7 @@ Cancellation revokes the call's grants and drains the reply within the remaining
 
 The app owns source selection and imports provider-backed files or directories to a local path. PluginKit reads the ZIP bundle and extracts the applicable target. Inspect the package, obtain approval for the snapshot and services, then await `InstallPackage()`. The installed host APK does not need to contain plugin code. HuxerUI resource directories and settings use the same APIs as desktop packages.
 
-Android SDK generation uses the native prebuilt `hpk` or the override, with a source-build fallback in PluginKit's host tool cache. Target Clang options come from the NDK, and `hpk abi` evaluates the target ABI without executing Android binaries. Publishing Android headers still needs this ABI tool when `HPK_BUILD_GENERATOR=OFF`. Set `HPK_HOST_TOOL` to an existing native `hpk` executable when a build environment supplies one. Android builds require API 23 or later and a matching NDK/SDK ABI.
+Android builds require API 23 or later and a matching NDK and SDK ABI. Publishing an Android plugin SDK uses the [native `hpk`](#use-the-prebuilt-host-tool) with NDK compiler options. The `hpk abi` step is required even with `HPK_BUILD_GENERATOR=OFF`.
 
 ## Install and call from the host
 
@@ -571,11 +599,24 @@ Call `ListPlugins()` for the initial catalog and retain the move-only token from
 
 `Diagnostics(plugin_id)` returns the installed status, current runtime state, and latest failure for the manager session. Use `Error::Code()` and `ErrorName()` for error handling. For `ContractMismatch`, check that your manifest points match the exported factories and that the host and plugin were built with the same published SDK and ABI. For `ApprovalMismatch`, inspect the current package files and present their digest for approval again. [Host API reference](include/huxerui/pluginkit.h)
 
+## Build the example preview
+
+Photo Studio and the CSV command mode share the same preview app. Keep a checkout of Lib-RemoteRender beside Lib-PluginKit, or set the `REMOTE_RENDER_SOURCE` CMake cache variable in the preview and Photo Studio plugin builds. From `examples/preview`, run the build command for your target.
+
+| Target | Build command | Preview output |
+| --- | --- | --- |
+| Windows | `huxerui build windows --abi x86_64 --config release` | `example_lib_plugin_kit.exe` |
+| macOS | `huxerui build macos --abi arm64 --config release` | `example_lib_plugin_kit.app/Contents/MacOS/example_lib_plugin_kit` |
+| Linux | `huxerui build linux --abi x86_64 --config release` | `example_lib_plugin_kit` |
+| Android | `huxerui build android --abi arm64-v8a --config debug` | `app-debug.apk` |
+
+On desktop the preview publishes its plugin SDK in `sdk/` under the build directory printed by the CLI. On Android, use `platform/android/app/.cxx/Debug/<configuration-hash>/<abi>/sdk` and `platform/android/app/build/outputs/apk/debug/app-debug.apk`, relative to `examples/preview`.
+
+Build standalone example plugins with the same SDK, ABI, toolchain, and configuration as the preview. For Intel macOS, substitute `--abi x86_64`. Set `CMAKE_OSX_ARCHITECTURES` to the chosen ABI for standalone macOS plugin builds and match the preview's deployment target, which defaults to macOS 12.0. For Linux aarch64, select `--abi aarch64` and use a matching SDK and compiler. For Android, use the matching NDK and the [Android CMake options](examples/csv_import/README.md#verify-on-android).
+
 ## Run Photo Studio
 
-The default preview is a photo editor with an original and a result pane. It opens with a sample photo. Install an effect package to add a tool, choose a strength, and click **Apply**. The filter reports progress and writes the result pixels to a stream. Its returned palette drives the color swatches under the result.
-
-Keep a checkout of Lib-RemoteRender beside Lib-PluginKit, or set `REMOTE_RENDER_SOURCE` in both builds. Build the preview using the platform commands below. Then build the two effect packages against its published SDK with the same toolchain, ABI, and configuration.
+Build the two effect packages from the repository root using the [preview SDK](#build-the-example-preview).
 
 ```sh
 cmake -S examples/photo_filters/plugin -B build/photo-plugins -G Ninja \
@@ -583,127 +624,17 @@ cmake -S examples/photo_filters/plugin -B build/photo-plugins -G Ninja \
 cmake --build build/photo-plugins
 ```
 
-Launch the preview executable with no arguments, or open the preview APK on Android. Use **Install folder** to open `build/photo-plugins/packages/warm/Release` or `build/photo-plugins/packages/mono/Release`. Use **Install bundle** to select a file produced by `hpk bundle`. The approval shows the selected target and the digest to approve. For Warm Tone, choose **Run in worker** to try a remotely rendered panel or **Run in app** to mount it in the host process. **Open photo** accepts a JPEG or PNG.
+For an Android debug build, set `CMAKE_BUILD_TYPE=Debug` and pass the matching Android plugin SDK as `PHOTO_STUDIO_SDK`. On macOS, sign each package library before approving its digest.
 
-Warm Tone supplies its own slider and presets through the panel contract. Its controls share the studio's Material theme. Select **Soft · 35%** to exercise a retained callback object or **Golden · 80%** to exercise the approved studio service. **Apply** uses the last strength reported by the panel. **Remove effect** removes the panel from the view tree and releases its extension handle through the composition lifecycle. Black & White uses the studio's strength slider in either mode. [Panel contract](examples/preview/sdk/photo/effect_panel.h) · [Studio theme](examples/preview/sdk/photo/studio_theme.h)
+Launch the preview executable with no arguments, or open the preview APK on Android. **Install folder** accepts `build/photo-plugins/packages/warm/Release` or `build/photo-plugins/packages/mono/Release`. Select the `Debug` folder for a debug build. **Install bundle** accepts a file produced by `hpk bundle`. **Open photo** accepts a JPEG or PNG. The studio starts with a sample photo.
 
-For Android, use the same NDK settings as the [Android CSV build](#android-csv-verification) and pass the matching Android SDK directory as `PHOTO_STUDIO_SDK`. For a debug preview, use `-DCMAKE_BUILD_TYPE=Debug` and select the package's `Debug` folder on the device. On macOS, sign each package library before approving its digest.
-
-The [host UI](examples/preview/src/photo_studio.cpp) discovers effects from package metadata. Both execution modes use the same [filter contract](examples/preview/sdk/photo/image_filter.h) and plugin implementation. The host decodes the source and caps the preview at 2048 pixels on its longest edge. PluginKit carries RGBA8 pixels through native streams and sends the palette back as typed data.
+Choose **Run in worker** or **Run in app** for Warm Tone to try the same plugin view in either mode. Its slider and presets set the strength. **Apply** streams the result pixels back to the host and updates the color swatches using the returned palette. **Soft · 35%** exercises a retained callback object, and **Golden · 80%** exercises an approved host service. **Remove effect** unmounts the view and releases its use of the extension handle. Black & White uses the studio's own strength slider. [Host UI](examples/preview/src/photo_studio.cpp) · [Filter contract](examples/preview/sdk/photo/image_filter.h) · [View contract](examples/preview/sdk/photo/effect_panel.h)
 
 The sample is [Mountain Lake Sunset](https://commons.wikimedia.org/wiki/File:Mountain_Lake_Sunset.jpg) by 420 Photography, dedicated to the public domain under CC0 1.0.
 
 ## Run the CSV example
 
-The preview also has a command mode for the standalone CSV plugin and its automated regressions. The package has two importers and one exporter. The plugin reports progress, calls a host service to record the row count, and reads a localized `max_rows` setting. The export contract exercises synchronous and asynchronous stream operations. [Command host](examples/preview/src/csv_host.cpp), [Plugin source](examples/csv_import/plugin/csv_importer.cpp)
-
-### Build the preview and plugin
-
-Run the applicable HuxerUI CLI command from the repository root and use the build directory it prints.
-
-| Platform | Build command |
-| --- | --- |
-| Windows | `huxerui build windows --abi x86_64 --config release` |
-| Linux | `huxerui build linux --config release` |
-| macOS | `huxerui build macos --config release` |
-
-The preview publishes the SDK in the build directory's `sdk/` subdirectory. Build the plugin separately with Ninja. Set `CSV_IMPORT_SDK` to that absolute path. Build the preview, worker, and plugin for the same ABI. On macOS, select `--abi arm64` or `--abi x86_64` for the CLI build and use the matching `-DCMAKE_OSX_ARCHITECTURES=arm64` or `-DCMAKE_OSX_ARCHITECTURES=x86_64` for the standalone plugin. Match the preview's deployment target, which defaults to macOS 12.0. On Linux, select `--abi x86_64` or `--abi aarch64` and use the corresponding compiler and HuxerUI SDK for the plugin build.
-
-```sh
-cmake -S examples/csv_import/plugin -B build/csv-plugin -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCSV_IMPORT_SDK=<absolute path to preview build>/sdk" -DCSV_IMPORT_TEST_FIXTURES=ON
-cmake --build build/csv-plugin
-```
-
-`build/csv-plugin/packages/csv-importer/Release` is the installable CSV package directory. For a local macOS run, sign the plugin libraries before inspecting their packages. The example uses ad hoc signing.
-
-| Platform | Preview executable relative to its build directory |
-| --- | --- |
-| Windows | `example_lib_plugin_kit.exe` |
-| Linux | `example_lib_plugin_kit` |
-| macOS | `example_lib_plugin_kit.app/Contents/MacOS/example_lib_plugin_kit` |
-
-### Install and use the CSV plugin
-
-The CLI takes the profile directory before the command and returns one JSON reply per command. Launch with `--cli` to open an interactive session on the default profile. Use a new profile for the following commands.
-
-```powershell
-$CsvHost = Join-Path '<preview build directory>' 'example_lib_plugin_kit.exe'
-$CsvProfile = 'build/csv-profile'
-$CsvPackage = 'build/csv-plugin/packages/csv-importer/Release'
-
-$CsvInfo = & $CsvHost $CsvProfile inspect $CsvPackage | ConvertFrom-Json
-& $CsvHost $CsvProfile install $CsvPackage $CsvInfo.digest worker_process status
-& $CsvHost $CsvProfile list
-& $CsvHost $CsvProfile import examples/csv_import/sample.csv example.csv
-& $CsvHost $CsvProfile settings example.csv zh-Hans-CN
-```
-
-On Linux or macOS, set `csv_host` to the executable from the table. The macOS example signs the plugin before inspection so approval covers the signed library.
-
-```sh
-csv_host='<path to preview executable>'
-csv_profile='build/csv-profile'
-csv_package='build/csv-plugin/packages/csv-importer/Release'
-
-if [ "$(uname -s)" = Darwin ]; then
-    codesign --force --sign - "$csv_package/plugin.dylib"
-fi
-
-digest=$("$csv_host" "$csv_profile" inspect "$csv_package" |
-    python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
-"$csv_host" "$csv_profile" install "$csv_package" "$digest" worker_process status
-"$csv_host" "$csv_profile" list
-"$csv_host" "$csv_profile" import examples/csv_import/sample.csv example.csv
-"$csv_host" "$csv_profile" settings example.csv zh-Hans-CN
-```
-
-Use `in_process` in the install command with a separate profile to try native execution. Passing just the profile opens a session that accepts one command per line. The `status` command can then report the most recent import's row count in that session. Use `set-settings <id> <revision> <overrides-file>` with a JSON object such as `{"max_rows": 1}` to limit the next activation to one data row per import.
-
-| Command | Example behavior |
-| --- | --- |
-| `round-trip <csv-file> <ssv-file> <plugin-id>` | Parse equivalent delimited inputs, export the table, and reimport the result. |
-| `convert <sync\|async> <ssv-file> <output-file> <plugin-id> [chunk-kib]` | Stream one conversion. The host publishes the output after the call succeeds. |
-| `convert-pair <sync\|async> <first-input> <first-output> <second-input> <second-output> <plugin-id>` | Route two inputs and two outputs through one call. The async variant also exercises two progress objects. |
-
-### Verify and package the preview
-
-Run the verification script with Python 3, passing the preview executable and the four fixture directories built above. On macOS, sign `plugin.dylib` in each directory before running the script.
-
-```sh
-python3 examples/csv_import/verify.py "$csv_host" \
-    build/csv-plugin/packages/csv-importer/Release \
-    build/csv-plugin/packages/csv-faults/Release \
-    build/csv-plugin/packages/csv-importer-worker/Release \
-    build/csv-plugin/packages/csv-faults-upgrade/Release
-```
-
-In PowerShell, use `python` and `$CsvHost`, with backticks for line continuation or the arguments on one line. The suite covers both modes, localized settings, callbacks, streaming inputs and outputs larger than 8 MiB, upgrade recovery, and reopening an existing profile. [Verification script](examples/csv_import/verify.py)
-
-Append `--hpk <path-to-hpk>` to also build the CSV sources through `hpk pack` and exercise bundle selection, approval, verification, and upgrades. Keep the same HuxerUI CLI and SDK available to the verification process. This checks target selection, stale build directories, resource validation, and installation with the reported digest.
-
-Use `huxerui package windows --abi x86_64 --config release` to build the Windows installer with the worker beside the preview executable. Use `huxerui package macos --config release` to package the macOS application with its helper.
-
-### Android CSV verification
-
-Build the existing preview with `huxerui build android --abi x86_64 --config debug` from `examples/preview`. The native build publishes the CSV SDK at `platform/android/app/.cxx/Debug/<configuration-hash>/x86_64/sdk` relative to that example. Use the matching `arm64-v8a` directory for an ARM device.
-
-Build the standalone CSV sources with the same NDK and configuration:
-
-```sh
-cmake -S examples/csv_import/plugin -B build/csv-android -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE="<NDK>/build/cmake/android.toolchain.cmake" \
-    -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-23 -DANDROID_STL=c++_shared \
-    -DCMAKE_BUILD_TYPE=Debug -DHUXERUI_HOME="<HuxerUI SDK>" \
-    -DCSV_IMPORT_SDK="<Android CSV SDK directory>" -DCSV_IMPORT_TEST_FIXTURES=ON
-cmake --build build/csv-android
-python3 examples/csv_import/verify_android.py \
-    examples/preview/platform/android/app/build/outputs/apk/debug/app-debug.apk \
-    build/csv-android/packages --serial <adb-device-id>
-```
-
-The runner installs the debuggable APK, then imports separately built packages into its private verification directory. It fills all four slots before activating another package to verify shared-process dispatch, cancellation, package-local disable, crash recovery, and a neighbor surviving upgrade. It also checks upgrade failure, saved-profile reuse, localized settings, and sync/async stream input and output above 8 MiB in both execution modes. Native module globals can persist across activations in a shared worker. Initialize and release activation state in the package hooks. The runner removes its own temporary files after verification. Production builds do not accept the example's command-file Intent.
-
-On Android, `hpk pack` first runs the normal CLI build, then completes the registered CMake package targets for the ABIs present in that build. It scans their staged package directories and uses the same package inspection and digest implementation with the Android target. This does not add files to the plugin package or require SDK CLI changes.
+The CSV plugin package provides two importers and one exporter. It exercises progress callbacks, host services, localized settings, and synchronous and asynchronous streams. The [CSV example guide](examples/csv_import/README.md) shows how to install it from the command line and run the desktop and Android regressions against the same preview build.
 
 ## License
 
