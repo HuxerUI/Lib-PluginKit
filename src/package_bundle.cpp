@@ -94,7 +94,7 @@ BundleSnapshot ReadBundleSnapshot(const fs::path& source, const fs::path& snapsh
 
   auto reader = ArchiveReader::Open(file, {.max_output_bytes = MaxBundleIndex});
   if (!reader.Succeeded()) ThrowArchiveError("Cannot open plugin bundle", reader.Error());
-  auto bytes = reader.Value().ReadEntry(IndexPath);
+  auto bytes = reader->ReadEntry(IndexPath);
   if (!bytes.Succeeded()) ThrowArchiveError("Cannot read bundle.json", bytes.Error());
   return {std::move(file), std::move(digest), ParseBundleIndex(bytes.Value())};
 }
@@ -110,7 +110,7 @@ void ExtractBundleTargets(const BundleSnapshot& bundle, std::span<const std::str
   limits.max_output_bytes *= paths.size();
   auto reader = ArchiveReader::Open(bundle.file, limits);
   if (!reader.Succeeded()) ThrowArchiveError("Cannot open plugin bundle", reader.Error());
-  auto extracted = reader.Value().ExtractEntries(paths, File(PathText(staging)));
+  auto extracted = reader->ExtractEntries(paths, File(PathText(staging)));
   if (!extracted.Succeeded()) ThrowArchiveError("Cannot extract selected bundle targets", extracted.Error());
 }
 

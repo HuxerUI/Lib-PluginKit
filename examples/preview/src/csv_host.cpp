@@ -540,7 +540,7 @@ Task<Json> Convert(PluginManager& manager, const std::vector<std::string>& args)
     auto input = AsyncInputStream::FromReader(
         [original, progress](std::stop_token, std::size_t count) -> Task<IoResult<huxerui::Bytes>> {
           auto result = co_await original->ReadAsync(count);
-          if (result.Succeeded()) progress->eof = result.Value().empty();
+          if (result.Succeeded()) progress->eof = result->empty();
           co_return result;
         });
     auto output = OpenStagedAsync(stage, fault);

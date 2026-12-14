@@ -82,12 +82,12 @@ void WriteBundle(const fs::path& destination, const fs::path& staging, const Bun
     if (!result.Succeeded()) ThrowArchiveError("Cannot write bundle", result.Error());
   };
   const auto json = EncodeBundleIndex(index);
-  write(archive.Value().AddEntry("bundle.json", AsBytes(json)));
+  write(archive->AddEntry("bundle.json", AsBytes(json)));
   for (const auto& [target, digest] : index.targets) {
     const auto name = BundleTargetPath(target);
-    write(archive.Value().AddPath(name, File(PathText(staging / name))));
+    write(archive->AddPath(name, File(PathText(staging / name))));
   }
-  write(archive.Value().Finish());
+  write(archive->Finish());
   if (fs::file_size(destination) > MaxBundleBytes) {
     throw Error(ErrorCode::PayloadTooLarge, "Bundle exceeds the 8 GiB file limit");
   }

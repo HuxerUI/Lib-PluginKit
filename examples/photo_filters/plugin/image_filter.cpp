@@ -88,7 +88,7 @@ public:
     }
     const auto end = co_await input.ReadAsync(1);
     if (!end.Succeeded()) throw Error(ErrorCode::Io, end.Error().message);
-    if (!end.Value().empty()) throw Error(ErrorCode::InvalidArgument, "Photo input exceeds its declared dimensions");
+    if (!end->empty()) throw Error(ErrorCode::InvalidArgument, "Photo input exceeds its declared dimensions");
     const auto closed = co_await output.CloseAsync();
     if (!closed.Succeeded()) throw Error(ErrorCode::Io, closed.Error().message);
 

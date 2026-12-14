@@ -314,7 +314,7 @@ public:
         [self = *this, slot](std::stop_token stop, std::size_t count) -> Task<IoResult<Bytes>> {
           count = (std::min)(count, MaxStreamChunk);
           auto result = co_await self.Async(slot, HPK_READ_STREAM, count, {}, stop);
-          if (result.Succeeded() && result.Value().size() > count) {
+          if (result.Succeeded() && result->size() > count) {
             throw Error(ErrorCode::Protocol, "The host returned more than the requested bytes");
           }
           co_return result;
@@ -342,7 +342,7 @@ public:
 private:
   static IoResult<void> Acknowledge(IoResult<Bytes> result) {
     if (!result.Succeeded()) return IoResult<void>(std::move(result).Error());
-    if (!result.Value().empty()) throw Error(ErrorCode::Protocol, "Unexpected bytes in a stream acknowledgement");
+    if (!result->empty()) throw Error(ErrorCode::Protocol, "Unexpected bytes in a stream acknowledgement");
     return IoResult<void>::Success();
   }
 
