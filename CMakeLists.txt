@@ -18,9 +18,6 @@ if (HPK_BUILD_PREBUILT AND (ANDROID OR IOS OR NOT PROJECT_IS_TOP_LEVEL OR NOT HP
 endif ()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
-if (HUXERUI_PROJECT_PLAN_ONLY)
-    return()
-endif ()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PluginKit.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PluginKitHostTool.cmake")
 
@@ -71,7 +68,13 @@ if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     endif ()
 endif ()
 
-huxerui_add_library(huxerui_pluginkit SOURCES ${kit_sources})
+huxerui_add_library(huxerui_pluginkit
+        SOURCES
+            ${kit_sources}
+        PUBLIC_INCLUDES
+            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+            "$<INSTALL_INTERFACE:include>"
+)
 add_library(HuxerUI::PluginKit ALIAS huxerui_pluginkit)
 
 if (NOT IOS)
@@ -100,10 +103,7 @@ if (NOT TARGET nlohmann_json::nlohmann_json)
     FetchContent_MakeAvailable(nlohmann_json)
 endif ()
 
-target_include_directories(huxerui_pluginkit PRIVATE ${kit_private_includes} PUBLIC
-    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-    "$<INSTALL_INTERFACE:include>"
-)
+target_include_directories(huxerui_pluginkit PRIVATE ${kit_private_includes})
 target_compile_features(huxerui_pluginkit PUBLIC cxx_std_20)
 if (HPK_BUILD_PREBUILT OR IOS)
     set(kit_framework HuxerUI::huxerui_static)

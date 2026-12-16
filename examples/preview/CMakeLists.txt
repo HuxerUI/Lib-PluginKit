@@ -9,9 +9,6 @@ endif ()
 project(example_lib_plugin_kit VERSION 0.1.0 LANGUAGES NONE)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
-if (HUXERUI_PROJECT_PLAN_ONLY)
-    return()
-endif ()
 
 get_filename_component(kit_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 if (WIN32)
@@ -28,10 +25,12 @@ if (NOT IOS)
 endif ()
 huxerui_add_app(example_lib_plugin_kit
     SOURCES src/photo_studio.cpp ${host_entry}
-    RESOURCES resources RESOURCE_NAMESPACE photo_studio_assets
-    ${HUXERUI_APP_RESOURCE_OUTPUT_ARGUMENTS}
     BUNDLE_NAME "Lib-PluginKit Preview"
     BUNDLE_IDENTIFIER "org.huxerui.lib.pluginkit.preview"
+)
+huxerui_add_resources(example_lib_plugin_kit
+    ROOT resources
+    NAMESPACE photo_studio_assets
 )
 huxerui_use_library(example_lib_plugin_kit
     TARGET HuxerUI::PluginKit
