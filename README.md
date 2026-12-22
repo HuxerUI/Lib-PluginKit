@@ -1,6 +1,6 @@
 # Lib-PluginKit
 
-Lib-PluginKit lets a HuxerUI application install C++ plugin packages from local files or register iOS App Extensions. A host registers typed extension points and approves an execution mode for each installed plugin. It calls the same interface with `handle->Method()` in either mode. In-process plugins use native C++ calls. Worker plugins run in a separate, windowless HuxerUI Runtime and use IPC for calls.
+Lib-PluginKit lets a HuxerUI application install C++ plugin packages from local files or register iOS App Extensions. A host registers typed extension points and approves an execution mode for each installed plugin. It calls the same interface with `handle->Method()` in either mode, supporting asynchronous `Task` calls, concurrent background-thread synchronous C++ calls, embedded remote UI `View`s, and headless `Subscription<T>` background engines. In-process plugins use native C++ calls. Worker plugins run in a separate, windowless HuxerUI Runtime over a single multiplexed IPC channel.
 
 Worker execution provides process fault isolation for trusted plugins. Workers run with the application's user permissions. [Run the CSV example](#run-the-csv-example) to try both modes, streams, callbacks, and settings with independently built packages.
 
@@ -384,7 +384,7 @@ Construct `PluginManager` with `RuntimeDesc::Android()` to enable the Android ba
 
 The library declares four private Services with separate process names. Processes start on demand. Each package is assigned to the least-loaded slot and stays there for the activation. Several packages can share a process, with independent PluginContexts, resources, settings, grants, and data directories. The slot count limits worker processes only. Normal package shutdown closes its channel; the process exits when the last channel retires. Process crashes, protocol failures, and unresponsive calls terminate every activation sharing that process. All affected packages report `WorkerExited`; the host remains alive. Binder death does not provide a portable exit code or signal, so those diagnostic fields can be absent on Android.
 
-Cancellation revokes the call's grants and drains the reply within the remaining deadline, bounded by a five-second cancellation budget. A process is terminated if the exchange cannot finish safely. A package upgrade drains that package and loads its new version from a separate installed path; other packages can retain the worker. In-process upgrades still require a host process restart. Uninstall retains data unless the host explicitly requests deletion.
+Cancellation revokes the call's grants and delivers a cooperative `std::stop_token` to the plugin; if the plugin unwinds within the five-second grace period, the shared Android worker process stays alive without disturbing sibling packages. An unresponsive call that exceeds the grace period terminates that worker process. A package upgrade drains that package and loads its new version from a separate installed path; other packages can retain the worker. In-process upgrades still require a host process restart. Uninstall retains data unless the host explicitly requests deletion.
 
 The app owns source selection and imports provider-backed files or directories to a local path. PluginKit reads the ZIP bundle and extracts the applicable target. Inspect the package, obtain approval for the snapshot and services, then await `InstallPackage()`. The installed host APK does not need to contain plugin code. HuxerUI resource directories and settings use the same APIs as desktop packages.
 
@@ -400,7 +400,7 @@ Construct the manager with `RuntimeDesc::IOS()`. Use the system extension browse
 
 `SetEnabled()` and `UninstallPackage()` manage the host's registration. The extension's writable data lives in the provider's container. Uninstalling with `PluginDataPolicy::Delete` clears the host's saved settings and allocates a fresh data directory on reinstall. The provider controls cleanup inside its own container.
 
-The Swift bridge opens an XPC session and hands off connected sockets for the v1 command channel, view callbacks, and RemoteRender. Plugin resources are read from the extension's own bundle. Inspection can cache the compiled resources needed for the host settings UI, with the release description and resource snapshot bounded by the v1 payload limit.
+The Swift bridge opens an XPC session and hands off a single connected socket for the multiplexed v1 protocol (RPCs, callbacks, streams, and subscriptions), plus on-demand sockets for RemoteRender. Plugin resources are read from the extension's own bundle. Inspection can cache the compiled resources needed for the host settings UI, with the release description and resource snapshot bounded by the v1 payload limit.
 
 ## Install and call from the host
 
@@ -485,23 +485,60 @@ Use public pure virtual methods with distinct names and a public virtual destruc
 
 | Usage | Supported signature |
 | --- | --- |
-| Ordinary value | `bool`, `std::int32_t`, `std::uint32_t`, `std::int64_t`, `std::uint64_t`, UTF-8 `std::string`, and aliases of these types |
-| Containers | `std::vector<T>` with the standard allocator and `std::optional<T>`, where `T` is a supported wire value |
-| Records | Named namespace-scope structs made of supported named public fields |
+| Ordinary value | `bool`, fixed-width integers (`std::int8_t`–`std::uint64_t`), `float`, `double`, UTF-8 `std::string`, `huxerui::Bytes`, `std::monostate`, scoped `enum class` with fixed-width integer underlying type (at namespace or public record scope), and aliases of these types |
+| Containers & variants | `std::vector<T>`, `std::optional<T>`, `std::array<T, N>` (including `std::array<std::byte, N>`), `std::pair<A, B>`, `std::tuple<Ts...>`, `std::map<K, V>`, `std::unordered_map<K, V>`, and `std::variant<Ts...>` with standard comparators/allocators |
+| Records | Named non-abstract aggregate structs (at namespace or public record scope) with named public fields; non-virtual helper methods, `operator==`/`<=>`, `static constexpr` members, type aliases, and nested `struct`/`enum class` declarations are allowed |
 | Custom value | An owning type with a visible `WireCodec<T>` specialization that projects it to a supported wire value |
-| Synchronous method | Return a wire value or `void`. Pass ordinary values by value or `const T&`. Pass `InputStream` and `OutputStream` by value. |
-| Task method | Return `Task<T>` or `Task<void>`. Pass values, `AsyncInputStream`, `AsyncOutputStream`, and invocation callback objects by value. |
-| Extension view | Return `View` by value from a synchronous extension method. Pass ordinary values, callback objects, `AsyncInputStream`, and `AsyncOutputStream`. |
+| Synchronous method | Return a wire value or `void`. Pass ordinary values by value, `const T&`, `std::string_view`, or `std::span<const std::byte>`. Pass `InputStream`, `OutputStream`, and optional `std::stop_token` (on extension interfaces) by value. Mark a class or synchronous method with `HPK_CONCURRENT` for concurrent background-thread execution. |
+| Task method | Return `Task<T>` or `Task<void>`. Pass values, `AsyncInputStream`, `AsyncOutputStream`, and invocation callback objects by value. Mark a class or `Task` method with `HPK_CONCURRENT` to allow same-handle concurrency. |
+| Extension view | Return `View` by value from a synchronous extension method. Pass ordinary values (including `const T&`, `std::string_view`, `std::span<const std::byte>`), callback objects, `AsyncInputStream`, and `AsyncOutputStream`. |
+| Headless subscription | Return `Task<Subscription<T>>` (default `T = void`) from an extension method. Pass ordinary values, callback objects, `AsyncInputStream`, and `AsyncOutputStream`. |
 
-Use structs with fields only for automatic record encoding. Recursive records and bit fields are rejected. Keep raw pointers, reference results, mutable references, and borrowed views on in-process-only interfaces.
+Aggregate records must not declare base classes, virtual methods, user-declared constructors, private non-static data members, or bit fields; recursive records are rejected. Keep raw pointers, reference results, mutable references, and overloaded or templated virtual methods on in-process-only interfaces.
 
 Link the host and every plugin implementing a `View` contract to `HuxerUI::RemoteRender` from the same checkout. Call the method through the extension handle and put the returned `View` in the host layout. Give a worker view a bounded layout area. Keep the extension handle alive while its view is mounted, and remove an in-process view before stopping or uninstalling its package.
 
-A worker view opens a render connection on mount. Its callbacks, approved host services, and streams use the plugin package's PluginKit callback channel. Unmounting cancels the view's composition tasks and revokes its grants. Use `UseTaskScope()` inside a view to load content asynchronously or report committed changes to the host.
+A worker view opens a render connection on mount. Its callbacks, approved host services, and streams share the package's multiplexed PluginKit channel as a retained scope. Unmounting cancels the view's composition tasks and revokes its grants. Use `UseTaskScope()` inside a view to load content asynchronously or report committed changes to the host.
+
+For headless background engines (such as language servers, build/device monitors, or debuggers), return `Task<Subscription<T>>` (`T = void` by default, or any wire handshake value). Inside the plugin, construct the subscription with `Subscription<T>::Start(...)` or `Subscription<T>::Create(...)`, which receives a copyable, thread-safe `SubscriptionContext`:
+- `ctx.Post(fn)` marshals background-thread notifications onto the plugin's application thread.
+- `ctx.Launch(task_or_factory)` runs managed coroutines under the subscription scope, where `GetService<T>()`, granted receivers/streams, and `GetInvocationStopToken()` remain valid.
+- `ctx.RunWorker(work)` runs blocking background work linked to the subscription's stop token and teardown drain.
+- `ctx.End(optional_error)` closes the subscription from the plugin side and notifies the host's `sub.OnClosed(...)`.
+
+```cpp
+// Plugin side: 1-RTT handshake + background thread pushing through ctx.Post -> ctx.Launch
+Task<hpk::Subscription<HandshakeInfo>> EngineImpl::Subscribe(
+    std::string root, std::shared_ptr<EngineClient> client) {
+  HandshakeInfo info{"engine-v1", root};
+  co_return hpk::Subscription<HandshakeInfo>::Create(
+      std::move(info), [client = std::move(client)](hpk::SubscriptionContext ctx) -> std::function<void()> {
+        auto worker = std::make_shared<std::jthread>([ctx, client](std::stop_token) {
+          while (!ctx.StopToken().stop_requested()) {
+            auto event = WaitNextEvent(ctx.StopToken());
+            ctx.Post([ctx, client, event = std::move(event)]() mutable {
+              (void)ctx.Launch([client, event = std::move(event)]() -> Task<void> {
+                co_await client->OnEvent(std::move(event));
+              });
+            });
+          }
+        });
+        return [worker] { worker->request_stop(); if (worker->joinable()) worker->join(); };
+      });
+}
+
+// Host side: open, inspect handshake, and close cleanly
+auto sub = co_await engine->Subscribe("/repo", client);
+std::clog << sub.Value().engine_name << '\n';
+sub.OnClosed([](std::optional<hpk::Error> err) { /* handle clean End() or failure */ });
+co_await sub.CloseAsync();
+```
+
+Each retained scope (`View` or `Subscription`) is bounded to 4 concurrent reverse callbacks so one noisy subscription cannot starve sibling scopes or mounted views. Closing the `Subscription`, dropping its `ExtensionHandle`, disabling the package, or shutting down immediately revokes grants and drains background work before instance teardown.
 
 In-process views inherit the host's theme. Worker views inherit the worker application's theme. Set an explicit theme inside the plugin view when it needs particular styles in both modes.
 
-Declare custom mappings in the interface header or in a header it includes. A mapping defines `WireType`, `static WireType Encode(const T&)`, and `static T Decode(WireType)`. Use this for enums, floating-point types, or application values that need validation. The CSV SDK maps a validated separator to text, for example.
+Declare custom mappings in the interface header or in a header it includes. A mapping defines `WireType`, `static WireType Encode(const T&)`, and `static T Decode(WireType)`. Explicit `WireCodec<T>` specializations take precedence over built-in codecs and are useful for application values that need custom validation or canonicalization. The CSV SDK maps a validated separator to text, for example.
 
 ```cpp
 using namespace huxerui;
@@ -519,19 +556,32 @@ struct pluginkit::WireCodec<csv_import::Separator> {
 
 IPC encodes the wire representation as CBOR. In-process dispatch uses the original C++ type. The contract fingerprint includes method signatures, parameter names and order, and the selected wire representations. Both the host and plugin must build with the published bindings. Ordinary IPC requests and replies have an 8 MiB limit. Use streams for large inputs or outputs. [CSV exporter contract](examples/preview/sdk/exporters/export_contract.h)
 
-### Streams and cancellation
+### Streams, concurrency, and cancellation
 
 Move SDK streams from the host into the extension call. In process the plugin reads from or writes to the original endpoint. A worker routes stream operations to their original endpoints in chunks of up to 1 MiB. Complete each operation before starting the next one. Synchronous worker stream callbacks run on a host I/O thread. Supply endpoints that can run there independently of the waiting application thread. Asynchronous stream callbacks run in the manager's application task scope.
 
-The plugin must successfully call `Close()` or await `CloseAsync()` on each output before returning success. The host can stage an output file and publish it after the call succeeds. Stream and callback access ends with that invocation, and cancellation or worker exit revokes outstanding grants. Await operations within the invocation or an awaited child Task. [CSV stream implementations](examples/csv_import/plugin/csv_package.h)
+The plugin must successfully call `Close()` or await `CloseAsync()` on each output before returning success. The host can stage an output file and publish it after the call succeeds. Stream and callback access ends with that invocation (or retained scope), and cancellation or worker exit revokes outstanding grants. Await operations within the invocation or an awaited child Task. [CSV stream implementations](examples/csv_import/plugin/csv_package.h)
 
-Managed calls for one package are serialized. The default deadline is 5 seconds, including startup and queue time. Pass a different timeout to `CreateExtension()` or `CreateExtensions()` if the workload needs it. A synchronous worker method waits for its reply and can return `Busy` while another call is running. Use a Task for work that needs to suspend or call back into the host.
+Calls across distinct `ExtensionHandle` instances run concurrently by default over the package's multiplexed transport (up to 64 concurrent in-flight calls per worker). Calls on the same `ExtensionHandle` are serialized by default; mark an interface class or method (Task or synchronous) with `HPK_CONCURRENT` to allow concurrent execution on the same handle in both `InProcess` and `WorkerProcess` modes. The default deadline is 5 seconds, including startup and queue time. Pass a different timeout to `CreateExtension()` or `CreateExtensions()` if the workload needs it.
 
-Cancelling a managed in-process Task requests cooperative stop. Plugin code can await `GetInvocationStopToken()`. Use `RunInvocationWorker()` when a blocking callable borrows the instance or context. PluginKit retains them until that callable finishes. Cancellation or a deadline during an active worker exchange can retire the worker. A call that times out in the queue leaves the running call alone. An unexpected worker exit completes pending calls with `WorkerExited`. A later call through a new handle can start a fresh activation.
+Synchronous methods behave according to the calling thread:
+- On the **host application (UI) thread**, a synchronous call fails fast with `Busy` if the handle is occupied by a conflicting call, and worker-side host service callbacks report `CallbackUnavailable` to prevent UI-thread deadlock.
+- On a **non-application background thread**, synchronous calls queue cleanly on serialized handles, run concurrently across threads when marked `HPK_CONCURRENT`, support cooperative cancellation via an optional `std::stop_token` parameter, and can invoke synchronous host services in both `InProcess` and `WorkerProcess` modes (host service implementations always run on the host application thread).
+- Background C++ threads can also bridge any `Task<T>` call synchronously with `plugins.SyncWait(task, stop)` or `SyncWait(app_scope, task, stop)` (calling `SyncWait` on the application thread fails fast with `ReentrantCall`).
+
+```cpp
+// Background C++ thread: call HPK_CONCURRENT sync methods directly or bridge Task<T> with SyncWait
+std::jthread worker([&plugins, &engine](std::stop_token stop) {
+  auto parsed = engine->ParseSync("int x = 1;", {}, stop);           // concurrent sync + cooperative stop
+  auto hover = plugins.SyncWait(engine->HoverAsync("x"), stop);      // bridge async Task<T> safely
+});
+```
+
+Cancelling a managed Task or cancelling a synchronous call's `std::stop_token` requests cooperative stop in both `InProcess` and `WorkerProcess` modes. Plugin code can inspect `GetInvocationStopToken()`, accept `std::stop_token`, or run blocking work with `RunInvocationWorker()`, which tracks background leases until exit. When a cooperative worker unwinds within the 5-second cancellation grace period, the worker process stays alive without restarting; if a worker ignores cancellation past the grace period, PluginKit aborts and retires that generation. A call that times out in the queue leaves running calls alone. An unexpected worker exit completes pending calls with `WorkerExited`. A later call through a new handle starts a fresh activation.
 
 ### Host services and invocation callbacks
 
-For reusable host functionality, mark a service interface with `HPK_REMOTE` and publish its generated bindings in the host SDK. Its operations use ordinary values. Register one implementation with `ProvideService<T>()` before calling `ApplyPendingChanges()` or installing packages that require it. Add the service's contract ID to `InstallOptions::services` or `UpgradeApproval::services` when approving the package.
+For reusable host functionality, mark a service interface with `HPK_REMOTE` and publish its generated bindings in the host SDK. Its `Task` operations accept ordinary values as well as `AsyncInputStream` and `AsyncOutputStream`. Register one implementation with `ProvideService<T>()` before calling `ApplyPendingChanges()` or installing packages that require it. Add the service's contract ID to `InstallOptions::services` or `UpgradeApproval::services` when approving the package.
 
 ```cpp
 plugins.ProvideService<csv_import::ImportStatus>(status_implementation);
@@ -543,11 +593,11 @@ hpk::InstallOptions options{
 co_await plugins.InstallPackage(package_file, *inspected.approval, std::move(options));
 ```
 
-Within a managed plugin call, `GetService<T>()` returns a handle synchronously. The method call checks the current invocation and the package's grant. Task service methods work in both execution modes. Synchronous service methods are available within synchronous managed in-process calls. An SDK can wrap a service in an ordinary function so the plugin calls `co_await SetImportedRows(rows)`. [CSV service interface](examples/preview/sdk/services/import_status.h), [CSV SDK helper](examples/preview/sdk/csv_sdk.h)
+Within a managed plugin call, `GetService<T>()` returns a handle synchronously. The method call checks the current invocation and the package's grant. Task service methods work in both execution modes (in calls, mounted views, and subscriptions). Synchronous service methods work in synchronous managed in-process calls and in synchronous worker calls invoked from non-application host threads (returning `CallbackUnavailable` if the host application thread is blocked waiting on the worker). An SDK can wrap a service in an ordinary function so the plugin calls `co_await SetImportedRows(rows)`. [CSV service interface](examples/preview/sdk/services/import_status.h), [CSV SDK helper](examples/preview/sdk/csv_sdk.h)
 
 For progress or other data specific to one call, pass a `std::shared_ptr<T>` to a Task operation. Declare `T` as an `HPK_REMOTE` interface in a separate SDK header with Task methods that take ordinary values. The SDK build generates the callback binding beside that header, such as `receivers/import_progress.bindings.h`. The host supplies a concrete implementation. The plugin uses `co_await progress->OnRows(rows, input_bytes)`. A null pointer omits the callback. Several callback parameters can refer to different host objects. [CSV callback interface](examples/preview/sdk/receivers/import_progress.h), [CSV importer](examples/csv_import/plugin/csv_importer.cpp)
 
-Host Task service and callback implementations run on the manager's application scope. They may read snapshots such as `ListPlugins()`, `ListExtensions()`, and `GetSettings()`. Schedule management changes and further managed calls after the callback returns to avoid `ReentrantCall`.
+Host Task service, receiver callback, and marshaled synchronous host service implementations all run on the manager's application thread/scope. They may read snapshots such as `ListPlugins()`, `ListExtensions()`, and `GetSettings()`. Schedule management changes and further managed calls after the callback returns to avoid `ReentrantCall`.
 
 ## Resources and settings
 
@@ -660,4 +710,4 @@ The CSV plugin package provides two importers and one exporter. It exercises pro
 
 ## License
 
-Lib-PluginKit uses the [MIT License](LICENSE). See the [design document](docs/design.md) for architecture and planned capabilities.
+Lib-PluginKit uses the [MIT License](LICENSE). See the [design document](docs/design.md) for architecture and planned capabilities, and [skills/huxerui-pluginkit](skills/huxerui-pluginkit/SKILL.md) for an AI agent skill covering contract authoring, host/plugin integration, and packaging.

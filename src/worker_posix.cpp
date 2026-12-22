@@ -1,5 +1,4 @@
 #include "worker_process.h"
-#include "stream_io.h"
 
 #include "posix_socket.h"
 
@@ -12,10 +11,12 @@ void Worker::StartReaper(pid_t child) {
   pid_ = child;
   run_->SetPid(static_cast<std::uint32_t>(child));
   try {
+    StartMux();
     reaper_ = std::thread([this, child] { Reap(child); });
   } catch (...) {
     run_->ActivationFailed(PluginFailureStage::StartWorker, std::current_exception());
     Stop();
+    if (transport_) transport_->Join();
     Reap(child);
     throw;
   }
@@ -23,7 +24,7 @@ void Worker::StartReaper(pid_t child) {
 
 Worker::~Worker() {
   Stop();
-  if (view_callback_reader_.joinable()) view_callback_reader_.join();
+  if (transport_) transport_->Join();
   if (reaper_.joinable()) reaper_.join();
 }
 
@@ -34,17 +35,25 @@ std::optional<std::uint32_t> Worker::Pid() const noexcept {
 }
 
 void Worker::Stop() noexcept {
-  std::lock_guard lock(stop_);
+  pid_t child = 0;
   {
-    std::lock_guard queue_lock(requests_);
-    if (!active_.exchange(false)) return;
+    std::lock_guard lock(stop_);
+    {
+      std::lock_guard queue_lock(state_mutex_);
+      if (!active_.exchange(false)) return;
+    }
+    child = pid_.load();
+    CloseTransportHandles();
+    if (child > 0) ::kill(-child, SIGKILL);
   }
-  request_ready_.notify_all();
+  slots_ready_.notify_all();
   generation_stop_.request_stop();
-  ::shutdown(socket_.get(), SHUT_RDWR);
-  ::shutdown(view_callback_socket_.get(), SHUT_RDWR);
-  const auto pid = pid_.load();
-  if (pid > 0) ::kill(-pid, SIGKILL);
+  callback_stop_.request_stop();
+  if (transport_) transport_->Close();
+  const Error closed(shutting_down_ ? ErrorCode::Closed : ErrorCode::WorkerExited,
+                     shutting_down_ ? "The plugin generation is closed" : "The plugin worker exited");
+  RevokeScopes(closed);
+  FailAllRequests(closed);
 }
 
 void Worker::WaitForExit(std::chrono::milliseconds timeout) {
@@ -75,31 +84,26 @@ void Worker::Reap(pid_t child) noexcept {
   exited_stop_.request_stop();
   run_->WorkerExited(exit_code, signal);
   exited_.notify_all();
-  ::shutdown(socket_.get(), SHUT_RDWR);
-  ::shutdown(view_callback_socket_.get(), SHUT_RDWR);
+  CloseTransportHandles();
 }
 
-Frame Worker::ReadViewCallback() {
-  const SocketStream stream(view_callback_socket_.get());
-  return ReadFrame([&](std::span<std::byte> bytes) { stream.Read(bytes); });
+MuxTransport::ReadFn Worker::MakeReader() {
+  const int fd = socket_.get();
+  return [fd](std::span<std::byte> bytes) { SocketStream(fd).Read(bytes); };
 }
 
-void Worker::WriteViewCallbackReply(const Frame& frame) {
-  const SocketStream stream(view_callback_socket_.get());
-  WriteFrame([&](std::span<const std::byte> bytes) { stream.Write(bytes); }, frame);
+MuxTransport::WriteFn Worker::MakeWriter() {
+  const int fd = socket_.get();
+  return [fd](std::span<const std::byte> bytes) { SocketStream(fd).Write(bytes); };
 }
 
-void Worker::CloseViewCallbackChannel() noexcept { ::shutdown(view_callback_socket_.get(), SHUT_RDWR); }
+MuxTransport::InterruptFn Worker::MakeInterrupter() {
+  const int fd = socket_.get();
+  return [fd](std::thread::native_handle_type, bool) { ::shutdown(fd, SHUT_RDWR); };
+}
 
-Frame Worker::Exchange(const Frame& request, Deadline deadline, std::stop_token stop,
-                        const std::shared_ptr<CallGrants>& grants) {
-  const SocketStream stream(socket_.get(), deadline);
-  StreamIo stream_io;
-  return ExchangeFrames(request, deadline, stop, grants, request.synchronous ? &stream_io : nullptr,
-                        [&stream](const Frame& outgoing) {
-    WriteFrame([&stream](std::span<const std::byte> bytes) { stream.Write(bytes); }, outgoing);
-    return ReadFrame([&stream](std::span<std::byte> bytes) { stream.Read(bytes); });
-  });
+void Worker::CloseTransportHandles() noexcept {
+  if (socket_) ::shutdown(socket_.get(), SHUT_RDWR);
 }
 
 } // namespace huxerui::pluginkit::detail

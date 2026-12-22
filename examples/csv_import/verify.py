@@ -1344,7 +1344,8 @@ def verify(host, package, faults, worker_csv, replacement, scratch):
     assert plugin(after_exit, csv_id)["worker_pid"] == csv_pid, after_exit
     assert restarted["ok"] and restarted["table"]["header"] == ["value"], restarted
     check_error(expired, "deadline_exceeded")
-    assert plugin(after_timeout, fault_id)["worker_pid"] is None, after_timeout
+    # Cooperative cancellation unwinds the Delay coroutine without killing the worker.
+    assert plugin(after_timeout, fault_id)["worker_pid"] is not None, after_timeout
     assert plugin(after_timeout, csv_id)["worker_pid"] == csv_pid, after_timeout
     assert recovered["ok"] and recovered["table"] == restarted["table"], recovered
     check_error(failure, "plugin_failed")
@@ -1386,7 +1387,7 @@ def verify(host, package, faults, worker_csv, replacement, scratch):
     assert before_timeout["last_imported_rows"] == 2, before_timeout
     check_error(expired, "deadline_exceeded")
     assert after_timeout["last_imported_rows"] == 42, after_timeout
-    assert plugin(after_workers, fault_id)["worker_pid"] is None, after_workers
+    assert plugin(after_workers, fault_id)["worker_pid"] is not None, after_workers
     assert plugin(after_workers, csv_id)["worker_pid"] == plugin(active, csv_id)["worker_pid"], after_workers
     lifetime, after_cancel, recovered = run(host, profile, commands=[
         ("check-receiver-lifetime", fault_id),
@@ -1444,7 +1445,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pluginkit csv ") as directory:
         host = args.host.resolve()
-        scratch = Path(directory)
+        scratch = Path(directory).resolve()
         if args.hpk:
             hpk = args.hpk.resolve()
             verify_pack(host, hpk, scratch)

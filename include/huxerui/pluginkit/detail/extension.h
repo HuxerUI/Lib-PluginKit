@@ -3,10 +3,14 @@
 /// @file
 /// @brief Execution modes and shared implementation of typed extension and service handles.
 
+#include <huxerui/app.h>
 #include <huxerui/pluginkit/detail/streams.h>
 #include <huxerui/pluginkit/detail/platform.h>
 
+#include <condition_variable>
 #include <functional>
+#include <mutex>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 
@@ -24,17 +28,70 @@ enum class ExecutionMode {
 
 namespace detail {
 
-using ServiceDispatch = std::function<Task<Bytes>(std::uint32_t, Bytes)>;
+using ServiceDispatch = std::function<Task<Bytes>(std::uint32_t, Bytes, HostInvocation)>;
 
 template<class Interface>
 ServiceDispatch BindCallback(std::shared_ptr<Interface> implementation) {
   if (!implementation) return {};
-  if constexpr (requires(Bytes bytes) { Contract<Interface>::Dispatch(*implementation, 0u, std::move(bytes), {}); }) {
-    return [implementation = std::move(implementation)](std::uint32_t operation, Bytes request) {
-      return Contract<Interface>::Dispatch(*implementation, operation, std::move(request), {});
+  if constexpr (requires(Bytes bytes, HostInvocation host) {
+        Contract<Interface>::Dispatch(*implementation, 0u, std::move(bytes), host);
+      }) {
+    return [implementation = std::move(implementation)](std::uint32_t operation, Bytes request, HostInvocation host) {
+      return Contract<Interface>::Dispatch(*implementation, operation, std::move(request), host);
     };
   } else {
     return {};
+  }
+}
+
+/// Dispatches a host-initiated stream request back to plugin-owned AsyncInputStream / AsyncOutputStream grants.
+inline std::int32_t HPK_CALL DispatchPluginStream(void* user, std::uint32_t slot, std::uint32_t operation,
+    std::uint32_t maximum_bytes, hpk_buffer_v1 payload, hpk_complete_v1 complete, void* complete_user) noexcept {
+  if (!user || !slot || !complete || (payload.size && !payload.data)) return HPK_INVALID_REQUEST;
+  auto* grants = static_cast<CallGrants*>(user);
+  try {
+    Bytes data;
+    if (payload.size) {
+      const auto view = std::as_bytes(std::span(payload.data, payload.size));
+      data.assign(view.begin(), view.end());
+    }
+    auto owner = grants->shared_from_this();
+    (void)UseApplicationTaskScope().Launch(
+        [owner = std::move(owner), slot, operation, maximum_bytes, data = std::move(data),
+         complete, complete_user]() mutable -> Task<void> {
+          auto report_error = [&](IoErrorCode code, std::string_view message) {
+            complete(complete_user, static_cast<std::uint32_t>(code) + 1u,
+                     {reinterpret_cast<const std::uint8_t*>(message.data()),
+                      static_cast<std::uint32_t>(message.size())});
+          };
+          try {
+            if (operation == HPK_READ_STREAM) {
+              auto result = co_await owner->ReadAsync(slot, maximum_bytes);
+              if (result.Succeeded()) {
+                const auto& bytes = result.Value();
+                complete(complete_user, 0, {reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                                            static_cast<std::uint32_t>(bytes.size())});
+              } else {
+                report_error(result.Error().code, result.Error().message);
+              }
+            } else if (operation == HPK_WRITE_STREAM) {
+              auto result = co_await owner->WriteAsync(slot, std::move(data));
+              if (result.Succeeded()) complete(complete_user, 0, {});
+              else report_error(result.Error().code, result.Error().message);
+            } else if (operation == HPK_CLOSE_STREAM) {
+              auto result = co_await owner->CloseAsync(slot);
+              if (result.Succeeded()) complete(complete_user, 0, {});
+              else report_error(result.Error().code, result.Error().message);
+            } else {
+              report_error(IoErrorCode::Io, "Invalid stream operation");
+            }
+          } catch (...) {
+            report_error(IoErrorCode::Io, "Plugin stream operation failed");
+          }
+        });
+    return HPK_OK;
+  } catch (...) {
+    return HPK_PLUGIN_FAILED;
   }
 }
 
@@ -50,6 +107,7 @@ void GrantReceiver(CallGrants& grants, std::uint32_t slot, std::shared_ptr<Inter
 struct LocalInvocation : std::enable_shared_from_this<LocalInvocation> {
   TaskExecution execution;
   TaskScope tasks;
+  std::thread::id app_thread;
   std::stop_source stop;
   std::shared_ptr<void> services;
   std::shared_ptr<CallGrants> grants;
@@ -60,11 +118,15 @@ struct LocalInvocation : std::enable_shared_from_this<LocalInvocation> {
   void (*leave_callback)(void*) = nullptr;
 };
 
-/// View mount tracked by its extension target so releasing the handle can close it.
+/// Retained scope (View mount or headless Subscription) tracked by its extension target.
 class MountedExtensionView {
 public:
   virtual ~MountedExtensionView() = default;
   virtual void Close() noexcept = 0;
+  virtual Task<void> CloseAsync() {
+    Close();
+    co_return;
+  }
 };
 
 #if HPK_PLATFORM_IOS
@@ -86,17 +148,48 @@ private:
 };
 #endif
 
-/// Owns the callback grants and cancellation signal for a single worker view mount.
-struct ViewCallbackGrants {
-  explicit ViewCallbackGrants(std::shared_ptr<CallGrants> grants)
-      : grants(grants ? grants->CopyForMount() : nullptr) {}
+/// Owns the callback grants and cancellation signal for a single retained scope (View mount or Subscription).
+struct CallbackScopeGrants {
+  explicit CallbackScopeGrants(std::shared_ptr<CallGrants> grants)
+      : grants(grants ? grants->CopyForScope() : std::make_shared<CallGrants>(0, HPK_MAX_SCOPE_CALLBACKS)) {}
 
-  ~ViewCallbackGrants() { Close(); }
+  ~CallbackScopeGrants() { Close(); }
 
-  /// Revokes access and wakes a host callback waiting on this mount.
-  void Close() noexcept {
+  /// Revokes access and wakes host callbacks waiting on this scope.
+  void Close(std::optional<Error> reason = std::nullopt) noexcept {
     if (grants) grants->Revoke();
     stop.request_stop();
+    std::function<void(std::optional<Error>)> callback;
+    {
+      std::lock_guard lock(mutex_);
+      if (closed_) return;
+      closed_ = true;
+      close_reason_ = std::move(reason);
+      callback = std::exchange(on_closed_, {});
+    }
+    if (callback) {
+      try {
+        callback(close_reason_);
+      } catch (...) {
+      }
+    }
+  }
+
+  bool IsClosed() const noexcept {
+    std::lock_guard lock(mutex_);
+    return closed_;
+  }
+
+  void SetOnClosed(std::function<void(std::optional<Error>)> callback) {
+    bool already_closed = false;
+    std::optional<Error> reason;
+    {
+      std::lock_guard lock(mutex_);
+      already_closed = closed_;
+      if (already_closed) reason = close_reason_;
+      else on_closed_ = std::move(callback);
+    }
+    if (already_closed && callback) callback(std::move(reason));
   }
 
   const std::shared_ptr<CallGrants> grants;
@@ -104,26 +197,66 @@ struct ViewCallbackGrants {
 #if HPK_PLATFORM_IOS
   std::shared_ptr<IOSRenderEndpoint> render_endpoint;
 #endif
+
+private:
+  mutable std::mutex mutex_;
+  bool closed_ = false;
+  std::optional<Error> close_reason_;
+  std::function<void(std::optional<Error>)> on_closed_;
 };
+
+using ViewCallbackGrants = CallbackScopeGrants;
 
 class ExtensionTarget {
 public:
   using LocalWork = std::function<Task<void>(void*, std::shared_ptr<LocalInvocation>)>;
+  using LocalSubscriptionSetup = std::function<std::function<void()>(const std::shared_ptr<ScopeEndpoint>&)>;
+
+  struct LocalSubscriptionOpening {
+    std::shared_ptr<ScopeEndpoint> endpoint;
+    std::shared_ptr<MountedExtensionView> owner;
+    std::function<void(LocalSubscriptionSetup)> start;
+    std::function<void()> cancel;
+  };
+
+  struct WorkerSubscriptionReply {
+    std::uint32_t scope_id = 0;
+    Bytes payload;
+  };
+
   virtual ~ExtensionTarget() = default;
   virtual ExecutionMode Mode() const noexcept = 0;
   virtual void Check() const = 0;
   virtual void Release() noexcept = 0;
   virtual void* BorrowLocal();
-  virtual void CallLocal(const std::function<void(void*)>& work, std::shared_ptr<CallGrants> grants);
-  virtual Task<void> CallLocal(LocalWork work, std::shared_ptr<CallGrants> grants);
-  virtual Bytes CallWorkerSync(std::uint32_t operation, Bytes request, std::shared_ptr<CallGrants> grants);
-  virtual Task<Bytes> CallWorker(std::uint32_t operation, Bytes request, std::shared_ptr<CallGrants> grants);
+  virtual void CallLocal(const std::function<void(void*)>& work, std::shared_ptr<CallGrants> grants,
+                         bool concurrent = false, std::stop_token stop = {}, bool allow_background = false);
+  virtual Task<void> CallLocal(LocalWork work, std::shared_ptr<CallGrants> grants, bool concurrent = false);
+  virtual Bytes CallWorkerSync(std::uint32_t operation, Bytes request, std::shared_ptr<CallGrants> grants,
+                               bool concurrent = false, std::stop_token stop = {});
+  virtual Task<Bytes> CallWorker(std::uint32_t operation, Bytes request, std::shared_ptr<CallGrants> grants,
+                                 bool concurrent = false);
 
-  /// Registers grants for this mount and attaches the worker's render connection through the command channel.
-  virtual Task<Bytes> OpenWorkerView(std::uint32_t operation, Bytes request, std::shared_ptr<ViewCallbackGrants> view_grants);
+  /// Registers grants for this mount/scope and opens it through the multiplexed channel.
+  virtual Task<Bytes> OpenWorkerView(std::uint32_t operation, Bytes request, std::shared_ptr<CallbackScopeGrants> scope_grants);
 
-  /// Dispatches an approved service from a mounted in-process view on the application thread.
-  virtual Task<Bytes> CallViewService(ContractInfo, std::uint32_t, Bytes);
+  /// Opens a headless worker Subscription and returns both its host-assigned scope ID and encoded handshake reply.
+  virtual Task<WorkerSubscriptionReply> OpenWorkerSubscription(std::uint32_t operation, Bytes request,
+                                                               std::shared_ptr<CallbackScopeGrants> scope_grants,
+                                                               bool concurrent = false);
+
+  /// Requests graceful closure of a retained worker scope without closing the extension handle.
+  virtual Task<void> CloseWorkerScope(std::uint32_t scope_id);
+  virtual void CloseWorkerScopeDetached(std::uint32_t scope_id) noexcept;
+
+  /// Dispatches an approved service from a mounted in-process view or subscription on the application thread.
+  virtual Task<Bytes> CallViewService(ContractInfo, std::uint32_t, Bytes, std::shared_ptr<CallGrants> = {});
+
+  /// Opens a headless in-process Subscription tracked by LocalPlugin.
+  virtual LocalSubscriptionOpening BeginLocalSubscription(std::shared_ptr<CallbackScopeGrants> scope_grants);
+
+  /// Creates an in-process scope endpoint bound to an extension target and receiver/stream grants (used by Views).
+  virtual std::shared_ptr<ScopeEndpoint> CreateLocalViewScope(std::shared_ptr<CallbackScopeGrants> scope_grants);
 
   /// Records a weak reference while the composition owns the mount.
   void MountView(const std::shared_ptr<MountedExtensionView>& view) {
@@ -213,15 +346,6 @@ auto RunPluginWorker(Work work, Args... args)
     -> Task<std::invoke_result_t<Work&, std::stop_token, Args...>> {
   using Result = std::invoke_result_t<Work&, std::stop_token, Args...>;
   const auto& invocation = FindInvocation(co_await CurrentTaskExecution{});
-  if (!invocation.find_service) {
-    co_return co_await RunWorker(std::move(work), invocation.stop, std::move(args)...);
-  }
-  auto& call = *static_cast<LocalInvocation*>(invocation.services);
-  if (call.interruption) throw Error(ErrorCode::Closed, "The plugin call is closing");
-  // HuxerUI may cancel the awaiting coroutine before a running native job exits. Its captures own the lease.
-  auto lease = std::make_shared<int>();
-  std::erase_if(call.background, [](const auto& active) { return active.use_count() == 1; });
-  call.background.push_back(lease);
   struct OwnedWork {
     std::shared_ptr<int> lease;
     Work work;
@@ -233,6 +357,19 @@ auto RunPluginWorker(Work work, Args... args)
       }, std::move(arguments));
     }
   };
+  if (!invocation.find_service) {
+    if (invocation.stop.stop_requested()) throw Error(ErrorCode::Closed, "The plugin call is closing");
+    auto lease = std::make_shared<int>();
+    if (invocation.track_background) invocation.track_background(invocation.services, lease);
+    auto owned = OwnedWork{std::move(lease), std::move(work), {std::move(args)...}};
+    co_return co_await RunWorker(std::move(owned), invocation.stop);
+  }
+  auto& call = *static_cast<LocalInvocation*>(invocation.services);
+  if (call.interruption) throw Error(ErrorCode::Closed, "The plugin call is closing");
+  // HuxerUI may cancel the awaiting coroutine before a running native job exits. Its captures own the lease.
+  auto lease = std::make_shared<int>();
+  std::erase_if(call.background, [](const auto& active) { return active.use_count() == 1; });
+  call.background.push_back(lease);
   auto owned = OwnedWork{std::move(lease), std::move(work), {std::move(args)...}};
   co_return co_await RunWorker(std::move(owned), call.stop.get_token());
 }
@@ -277,36 +414,166 @@ Task<Result> InvokeService(std::uint32_t operation, Method method, Args... args)
       });
 }
 
-template<class Result, class Interface, class Invoke>
-Result InvokeServiceSync(Invoke invoke) {
+// Header-only stream adapters for in-process HostService calls: plugin modules link HuxerUI without the
+// host's libhuxerui_pluginkit static library, and InvokeLocalCallback already owns the reentry CallbackScope.
+inline AsyncInputStream LocalServiceInput(const std::shared_ptr<CallGrants>& grants, std::uint32_t slot,
+                                          TaskExecution execution) {
+  return AsyncInputStream::FromReader(
+      [weak = std::weak_ptr(grants), slot, execution](std::stop_token stop, std::size_t count) -> Task<IoResult<Bytes>> {
+        const auto current = co_await CurrentTaskExecution{};
+        CheckAsyncStream(execution, current, stop);
+        auto owner = weak.lock();
+        if (!owner) throw Error(ErrorCode::Closed, "The stream is outside its owning invocation");
+        co_return co_await owner->ReadAsync(slot, count);
+      });
+}
+
+inline AsyncOutputStream LocalServiceOutput(const std::shared_ptr<CallGrants>& grants, std::uint32_t slot,
+                                            TaskExecution execution) {
+  const auto weak = std::weak_ptr(grants);
+  return AsyncOutputStream::FromWriter(
+      [weak, slot, execution](std::stop_token stop, Bytes bytes) -> Task<IoResult<void>> {
+        const auto current = co_await CurrentTaskExecution{};
+        CheckAsyncStream(execution, current, stop);
+        auto owner = weak.lock();
+        if (!owner) throw Error(ErrorCode::Closed, "The stream is outside its owning invocation");
+        co_return co_await owner->WriteAsync(slot, std::move(bytes));
+      },
+      [weak, slot, execution](std::stop_token stop) -> Task<IoResult<void>> {
+        const auto current = co_await CurrentTaskExecution{};
+        CheckAsyncStream(execution, current, stop);
+        auto owner = weak.lock();
+        if (!owner) throw Error(ErrorCode::Closed, "The stream is outside its owning invocation");
+        co_return co_await owner->CloseAsync(slot);
+      });
+}
+
+template<class Result, class Interface, class Encode, class InvokeLocalFn>
+Task<Result> InvokeServiceWithStreams(std::uint32_t operation, Encode encode, InvokeLocalFn invoke_local,
+                                      std::shared_ptr<CallGrants> stream_grants) {
+  const RevokeGrants revoke{stream_grants};
+  if (auto view = CurrentViewEndpoint()) {
+    auto result = co_await view->Call(0, Contract<Interface>::Info, operation, encode(), stream_grants);
+    stream_grants->Complete();
+    co_return DecodeResult<Result, Interface>(result);
+  }
+  const auto& invocation = FindInvocation(co_await CurrentTaskExecution{});
+  auto service = ResolveService<Interface>(invocation);
+  if (service.worker) {
+    if constexpr (std::is_void_v<Result>) {
+      co_await InvokeHost<void, Interface>(
+          *service.worker, Contract<Interface>::Info, operation, encode(), stream_grants, DispatchPluginStream);
+      stream_grants->Complete();
+      co_return;
+    } else {
+      auto result = co_await InvokeHost<Result, Interface>(
+          *service.worker, Contract<Interface>::Info, operation, encode(), stream_grants, DispatchPluginStream);
+      stream_grants->Complete();
+      co_return result;
+    }
+  }
+  auto call = static_cast<LocalInvocation*>(invocation.services)->shared_from_this();
+  auto access = call->grants ? call->grants->AcquireService() : CallGrants::Access{};
+  auto invoke_wrapped = [access = std::move(access), target = std::move(service.local),
+                         invoke_local = std::move(invoke_local), stream_grants]() mutable -> Task<Result> {
+    const auto execution = co_await CurrentTaskExecution{};
+    if constexpr (std::is_void_v<Result>) {
+      co_await invoke_local(*target, stream_grants, execution);
+      stream_grants->Complete();
+    } else {
+      auto value = co_await invoke_local(*target, stream_grants, execution);
+      stream_grants->Complete();
+      co_return value;
+    }
+  };
+  co_return co_await InvokeLocalCallback<Result>(std::move(call), std::move(invoke_wrapped));
+}
+
+template<class Result, class Interface, class Encode, class Invoke>
+Result InvokeServiceSync(std::uint32_t operation, Encode encode, Invoke invoke) {
   const auto& invocation = FindSynchronousInvocation();
   auto service = ResolveService<Interface>(invocation);
+  if (service.worker) {
+    auto response = service.worker->StartSync(Contract<Interface>::Info, operation, encode());
+    return DecodeResult<Result, Interface>(response);
+  }
   const auto& call = *static_cast<LocalInvocation*>(invocation.services);
   auto access = call.grants ? call.grants->AcquireService() : CallGrants::Access{};
-  const std::unique_ptr<void, void(*)(void*)> scope(call.enter_callback({}), call.leave_callback);
-  return invoke(*service.local);
+  if (call.app_thread == std::thread::id{} || std::this_thread::get_id() == call.app_thread) {
+    const std::unique_ptr<void, void(*)(void*)> scope(call.enter_callback({}), call.leave_callback);
+    return invoke(*service.local);
+  }
+  // Background-thread in-process sync call: marshal the HostService call onto the host application thread.
+  struct SyncReply {
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool done = false;
+    std::exception_ptr error;
+    std::conditional_t<std::is_void_v<Result>, bool, std::optional<Result>> value{};
+  };
+  auto reply = std::make_shared<SyncReply>();
+  struct DropGuard {
+    explicit DropGuard(std::shared_ptr<SyncReply> r) : reply(std::move(r)) {}
+    DropGuard(const DropGuard&) = delete;
+    DropGuard& operator=(const DropGuard&) = delete;
+    std::shared_ptr<SyncReply> reply;
+    ~DropGuard() {
+      std::lock_guard lock(reply->mutex);
+      if (!reply->done) {
+        reply->error = std::make_exception_ptr(Error(ErrorCode::Closed, "The host service scope is closed"));
+        reply->done = true;
+        reply->ready.notify_one();
+      }
+    }
+  };
+  auto guard = std::make_shared<DropGuard>(reply);
+  try {
+    call.tasks.Post([guard = std::move(guard), &call, &service, &invoke] {
+      auto& r = *guard->reply;
+      try {
+        const std::unique_ptr<void, void(*)(void*)> scope(call.enter_callback({}), call.leave_callback);
+        if constexpr (std::is_void_v<Result>) {
+          invoke(*service.local);
+        } else {
+          r.value.emplace(invoke(*service.local));
+        }
+      } catch (...) {
+        r.error = std::current_exception();
+      }
+      std::lock_guard lock(r.mutex);
+      r.done = true;
+      r.ready.notify_one();
+    });
+  } catch (...) {
+    throw Error(ErrorCode::Closed, "The host service scope is closed");
+  }
+  std::unique_lock lock(reply->mutex);
+  reply->ready.wait(lock, [&] { return reply->done; });
+  if (reply->error) std::rethrow_exception(reply->error);
+  if constexpr (!std::is_void_v<Result>) return std::move(*reply->value);
 }
 
 template<class Result, class Interface, class Encode>
 Task<Result> InvokeWorker(std::shared_ptr<ExtensionTarget> target, std::uint32_t operation, Encode encode,
-                          std::shared_ptr<CallGrants> grants) {
+                          std::shared_ptr<CallGrants> grants, bool concurrent = false) {
   target->Check();
-  co_return DecodeResult<Result, Interface>(co_await target->CallWorker(operation, encode(), std::move(grants)));
+  co_return DecodeResult<Result, Interface>(co_await target->CallWorker(operation, encode(), std::move(grants), concurrent));
 }
 
 template<class Result, class Invoke>
-Task<Result> InvokeLocal(std::shared_ptr<ExtensionTarget> target, Invoke invoke, std::shared_ptr<CallGrants> grants) {
+Task<Result> InvokeLocal(std::shared_ptr<ExtensionTarget> target, Invoke invoke, std::shared_ptr<CallGrants> grants,
+                         bool concurrent = false) {
   // The native invocation can own move-only arguments. The scheduled work is a copyable handle to that state.
   auto work = std::make_shared<Invoke>(std::move(invoke));
   if constexpr (std::is_void_v<Result>) {
     co_await target->CallLocal([work](void* object, auto invocation) {
       return (*work)(object, std::move(invocation));
-    }, std::move(grants));
+    }, std::move(grants), concurrent);
   } else {
     auto result = std::make_shared<std::optional<Result>>();
     co_await target->CallLocal([work, result](void* object, auto invocation) {
       return (*work)(object, std::move(invocation), result);
-    }, std::move(grants));
+    }, std::move(grants), concurrent);
     co_return std::move(**result);
   }
 }
@@ -317,12 +584,14 @@ Task<void> StoreLocalResult(Task<Result> call, std::shared_ptr<std::optional<Res
 }
 
 template<class Result, class Invoke>
-Result InvokeLocalSync(ExtensionTarget& target, Invoke invoke, std::shared_ptr<CallGrants> grants = {}) {
+Result InvokeLocalSync(ExtensionTarget& target, Invoke invoke, std::shared_ptr<CallGrants> grants = {},
+                       bool concurrent = false, std::stop_token stop = {}, bool allow_background = false) {
   if constexpr (std::is_void_v<Result>) {
-    target.CallLocal(invoke, std::move(grants));
+    target.CallLocal(invoke, std::move(grants), concurrent, std::move(stop), allow_background);
   } else {
     std::optional<Result> result;
-    target.CallLocal([&](void* object) { result.emplace(invoke(object)); }, std::move(grants));
+    target.CallLocal([&](void* object) { result.emplace(invoke(object)); }, std::move(grants),
+                     concurrent, std::move(stop), allow_background);
     return std::move(*result);
   }
 }
@@ -332,7 +601,8 @@ Result InvokeLocalSync(ExtensionTarget& target, Invoke invoke, std::shared_ptr<C
 /// @brief Typed access to a host service published only for in-process callers.
 ///
 /// Resolve the service from a synchronous managed invocation. HPK_REMOTE contracts provide a generated
-/// specialization whose Task methods also resolve services from an asynchronous invocation.
+/// specialization whose Task methods also resolve services from an asynchronous invocation, mounted view,
+/// or headless subscription.
 /// @tparam Interface Service interface with a Contract specialization.
 /// @see GetService(), PluginManager::ProvideService()
 template<class Interface>

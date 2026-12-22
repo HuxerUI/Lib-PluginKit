@@ -9,21 +9,47 @@
 
 namespace huxerui::pluginkit::detail {
 
-enum class Command : std::uint32_t { Activate = 1, Create, Invoke, Close, Shutdown };
-enum class FrameKind : std::uint32_t { Request = 1, Reply, ServiceCall, ServiceReply, StreamCall, StreamReply };
+enum class Command : std::uint32_t { Activate = 1, Create, Invoke, Close, CloseScope, Shutdown };
+enum class FrameKind : std::uint32_t {
+  Request = 1,
+  Reply,
+  Cancel,
+  ScopeClosed,
+  ServiceCall,
+  ServiceReply,
+  StreamCall,
+  StreamReply,
+};
 
+inline constexpr std::uint32_t FrameFlagSynchronous = 1u;
+inline constexpr std::uint32_t FrameFlagAllowCallbacks = 2u;
+
+/// Wire message laid out in the exact order of the 12-word (48-byte) little-endian frame header:
+/// [magic, kind, code, call, scope, callback, instance, operation, slot, flags, read_limit, payload_size].
 struct Frame {
-  std::uint32_t code;
+  FrameKind kind = FrameKind::Request;
+  std::uint32_t code = 0;
+  std::uint32_t call = 0;
+  std::uint32_t scope = 0;
+  std::uint32_t callback = 0;
   std::uint32_t instance = 0;
   std::uint32_t operation = 0;
-  Bytes payload;
-  FrameKind kind = FrameKind::Request;
-  std::uint32_t call = 0;
-  std::uint32_t callback = 0;
-  // Reverse calls carry a one-based parameter slot. Zero identifies a registered host service.
+  /// One-based parameter slot for receiver/stream calls, or zero for registered host services.
   std::uint32_t slot = 0;
-  bool synchronous = false;
+  std::uint32_t flags = 0;
   std::uint32_t read_limit = 0;
+  Bytes payload;
+
+  bool Synchronous() const noexcept { return (flags & FrameFlagSynchronous) != 0; }
+  void SetSynchronous(bool value) noexcept {
+    if (value) flags |= FrameFlagSynchronous;
+    else flags &= ~FrameFlagSynchronous;
+  }
+  bool AllowCallbacks() const noexcept { return (flags & FrameFlagAllowCallbacks) != 0; }
+  void SetAllowCallbacks(bool value) noexcept {
+    if (value) flags |= FrameFlagAllowCallbacks;
+    else flags &= ~FrameFlagAllowCallbacks;
+  }
 };
 
 inline constexpr std::uint32_t FrameMagic = 0x314b5048; // HPK1 in little-endian byte order.
@@ -135,10 +161,12 @@ inline ServiceRequest ReadServicePayload(std::span<const std::byte> payload) {
 inline Frame ErrorReply(const Error& error) {
   const std::string_view message(error.what());
   const auto bytes = AsBytes(message.size() <= MaxPayload && IsUtf8(message) ? message : "PluginKit operation failed");
-  return {static_cast<std::uint32_t>(error.Code()), 0, 0, Bytes(bytes.begin(), bytes.end())};
+  return {.kind = FrameKind::Reply, .code = static_cast<std::uint32_t>(error.Code()),
+          .payload = Bytes(bytes.begin(), bytes.end())};
 }
 
 inline std::size_t FramePayloadLimit(FrameKind kind) noexcept {
+  if (kind == FrameKind::Cancel) return 0;
   return kind == FrameKind::StreamCall || kind == FrameKind::StreamReply ? MaxStreamChunk : MaxPayload;
 }
 
@@ -154,28 +182,42 @@ void WriteFrame(Write&& write, const Frame& frame) {
   if (frame.payload.size() > FramePayloadLimit(frame.kind)) {
     throw Error(ErrorCode::PayloadTooLarge, "Worker frame exceeds the byte limit");
   }
-  const std::array<std::uint32_t, 11> header{
-      FrameMagic, static_cast<std::uint32_t>(frame.kind), frame.call, frame.callback, frame.code, frame.instance,
-      frame.operation, static_cast<std::uint32_t>(frame.payload.size()), frame.slot, frame.synchronous,
-      frame.read_limit};
+  const std::array<std::uint32_t, 12> header{
+      FrameMagic, static_cast<std::uint32_t>(frame.kind), frame.code, frame.call, frame.scope, frame.callback,
+      frame.instance, frame.operation, frame.slot, frame.flags, frame.read_limit,
+      static_cast<std::uint32_t>(frame.payload.size())};
   write(std::as_bytes(std::span(header)));
-  write(std::span<const std::byte>(frame.payload));
+  if (!frame.payload.empty()) write(std::span<const std::byte>(frame.payload));
 }
 
 template<class Read>
 Frame ReadFrame(Read&& read) {
-  std::array<std::uint32_t, 11> header{};
+  std::array<std::uint32_t, 12> header{};
   read(std::as_writable_bytes(std::span(header)));
   const auto kind = static_cast<FrameKind>(header[1]);
+  const auto flags = header[9];
+  const auto read_limit = header[10];
+  const auto payload_size = header[11];
   if (header[0] != FrameMagic || kind < FrameKind::Request || kind > FrameKind::StreamReply ||
-      header[7] > FramePayloadLimit(kind) || header[9] > 1 ||
-      (kind == FrameKind::StreamCall && (!header[8] || !IsStreamOperation(header[6], header[10], header[7]))) ||
-      (kind != FrameKind::StreamCall && header[10])) {
+      payload_size > FramePayloadLimit(kind) || (flags & ~(FrameFlagSynchronous | FrameFlagAllowCallbacks)) != 0 ||
+      (kind != FrameKind::Request && flags != 0) ||
+      (kind == FrameKind::StreamCall && (!header[8] || !IsStreamOperation(header[7], read_limit, payload_size))) ||
+      (kind != FrameKind::StreamCall && read_limit != 0)) {
     throw Error(ErrorCode::Protocol, "Invalid worker frame header");
   }
-  Frame frame{header[4], header[5], header[6], Bytes(header[7]), kind,
-              header[2], header[3], header[8], header[9] != 0, header[10]};
-  read(std::span(frame.payload));
+  Frame frame{};
+  frame.kind = kind;
+  frame.code = header[2];
+  frame.call = header[3];
+  frame.scope = header[4];
+  frame.callback = header[5];
+  frame.instance = header[6];
+  frame.operation = header[7];
+  frame.slot = header[8];
+  frame.flags = flags;
+  frame.read_limit = read_limit;
+  frame.payload.resize(payload_size);
+  if (payload_size) read(std::span(frame.payload));
   return frame;
 }
 

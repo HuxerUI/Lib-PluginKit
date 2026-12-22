@@ -26,10 +26,11 @@ struct ReceiverRegistration {
 class CallGrants : public std::enable_shared_from_this<CallGrants> {
   using Endpoint = std::variant<InputStream, OutputStream, AsyncInputStream, AsyncOutputStream, ReceiverRegistration>;
   struct Slot {
-    // Mounts share the supplied streams and receiver objects, but track access and output state independently.
+    // Scopes share the supplied streams and receiver objects, but track access and output state independently.
     std::shared_ptr<Endpoint> endpoint;
     bool output_closed = false;
     bool output_failed = false;
+    bool stream_busy = false;
   };
 
 public:
@@ -37,28 +38,44 @@ public:
   class Access {
   public:
     Access() = default;
-    Access(Access&&) noexcept = default;
+    Access(Access&& other) noexcept
+        : owner_(std::move(other.owner_)), slot_(std::move(other.slot_)), stream_(std::exchange(other.stream_, false)) {}
+    Access& operator=(Access&& other) noexcept {
+      if (this != &other) {
+        Release();
+        owner_ = std::move(other.owner_);
+        slot_ = std::move(other.slot_);
+        stream_ = std::exchange(other.stream_, false);
+      }
+      return *this;
+    }
     Access(const Access&) = delete;
     Access& operator=(const Access&) = delete;
-    ~Access() {
-      if (owner_) {
-        std::lock_guard lock(owner_->mutex_);
-        owner_->active_ = false;
-      }
-    }
+    ~Access() { Release(); }
 
     template<class T>
     T& Get() const { return std::get<T>(*slot_->endpoint); }
 
   private:
     friend class CallGrants;
-    Access(std::shared_ptr<CallGrants> owner, std::shared_ptr<Slot> slot)
-        : owner_(std::move(owner)), slot_(std::move(slot)) {}
+    Access(std::shared_ptr<CallGrants> owner, std::shared_ptr<Slot> slot, bool stream = false)
+        : owner_(std::move(owner)), slot_(std::move(slot)), stream_(stream) {}
+    void Release() noexcept {
+      if (owner_) {
+        std::lock_guard lock(owner_->mutex_);
+        if (owner_->active_count_ > 0) --owner_->active_count_;
+        if (stream_ && slot_) slot_->stream_busy = false;
+        owner_.reset();
+        slot_.reset();
+        stream_ = false;
+      }
+    }
     std::shared_ptr<CallGrants> owner_;
     std::shared_ptr<Slot> slot_;
+    bool stream_ = false;
   };
 
-  explicit CallGrants(std::size_t count) : slots_(count) {}
+  explicit CallGrants(std::size_t count, std::size_t max_active = 1) : slots_(count), max_active_(max_active) {}
 
   // Bind arguments before publishing the invocation. Slots are the one-based parameter positions.
   template<class T>
@@ -76,16 +93,18 @@ public:
     deadline_ = deadline;
   }
 
-  /// @brief Creates a grant table for one mount from the factory's original arguments.
+  /// @brief Creates a grant table for one retained scope (View mount or Subscription) from original arguments.
   /// @return Independent grants referring to the same receiver objects and stream instances.
-  std::shared_ptr<CallGrants> CopyForMount() {
+  std::shared_ptr<CallGrants> CopyForScope() {
     std::lock_guard lock(mutex_);
-    auto grants = std::make_shared<CallGrants>(slots_.size());
+    auto grants = std::make_shared<CallGrants>(slots_.size(), HPK_MAX_SCOPE_CALLBACKS);
     for (std::size_t index = 0; index < slots_.size(); ++index) {
       if (const auto& slot = slots_[index]) grants->slots_[index] = std::make_shared<Slot>(Slot{slot->endpoint});
     }
     return grants;
   }
+
+  std::shared_ptr<CallGrants> CopyForMount() { return CopyForScope(); }
 
   void Revoke() noexcept {
     std::vector<std::shared_ptr<Slot>> released;
@@ -101,7 +120,7 @@ public:
     {
       std::lock_guard lock(mutex_);
       if (revoked_) throw Error(ErrorCode::Closed, "The invocation grants have been revoked");
-      if (active_) throw Error(ErrorCode::Busy, "An invocation callback is still active");
+      if (active_count_ != 0) throw Error(ErrorCode::Busy, "An invocation callback is still active");
       for (const auto& slot : slots_) {
         if (slot && (std::holds_alternative<OutputStream>(*slot->endpoint) ||
                      std::holds_alternative<AsyncOutputStream>(*slot->endpoint)) && !slot->output_closed) {
@@ -170,14 +189,18 @@ private:
     return slot && slot <= slots_.size() ? slots_[slot - 1] : nullptr;
   }
 
-  Access Begin(std::shared_ptr<Slot> entry) {
+  Access Begin(std::shared_ptr<Slot> entry, bool stream = false) {
     if (std::chrono::steady_clock::now() >= deadline_) {
       throw Error(ErrorCode::DeadlineExceeded, "The callback exceeded the invocation deadline");
     }
-    if (active_) throw Error(ErrorCode::Busy, "The invocation already has an active callback");
+    if (active_count_ >= max_active_) throw Error(ErrorCode::Busy, "The invocation callback limit was reached");
+    if (stream && entry && entry->stream_busy) {
+      throw Error(ErrorCode::Busy, "The stream already has an active operation");
+    }
     auto owner = shared_from_this();
-    active_ = true;
-    return {std::move(owner), std::move(entry)};
+    ++active_count_;
+    if (stream && entry) entry->stream_busy = true;
+    return {std::move(owner), std::move(entry), stream};
   }
 
   template<class T>
@@ -188,16 +211,18 @@ private:
     if (!std::holds_alternative<T>(*entry->endpoint)) {
       throw Error(ErrorCode::Protocol, "The invocation endpoint has a different type");
     }
+    constexpr bool is_stream = std::is_same_v<T, InputStream> || std::is_same_v<T, OutputStream> ||
+        std::is_same_v<T, AsyncInputStream> || std::is_same_v<T, AsyncOutputStream>;
     if constexpr (std::is_same_v<T, OutputStream> || std::is_same_v<T, AsyncOutputStream>) {
       if (entry->output_failed || entry->output_closed) {
         throw Error(ErrorCode::Closed, "The invocation output stream is closed");
       }
-      auto access = Begin(entry);
+      auto access = Begin(entry, true);
       // A failed or interrupted write or close must prevent a successful invocation.
       entry->output_failed = true;
       return access;
     } else {
-      return Begin(std::move(entry));
+      return Begin(std::move(entry), is_stream);
     }
   }
 
@@ -210,7 +235,10 @@ private:
   std::chrono::steady_clock::time_point deadline_ = std::chrono::steady_clock::time_point::max();
   std::mutex mutex_;
   std::vector<std::shared_ptr<Slot>> slots_;
-  bool active_ = false;
+  // Caps total concurrent callbacks on this grant table (1 for calls, HPK_MAX_SCOPE_CALLBACKS for retained scopes).
+  // Individual stream slots remain serialized via Slot::stream_busy.
+  std::size_t max_active_ = 1;
+  std::size_t active_count_ = 0;
   bool revoked_ = false;
 };
 

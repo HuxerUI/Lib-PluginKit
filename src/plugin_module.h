@@ -32,6 +32,7 @@ inline void CheckPluginStatus(std::int32_t status) {
     case HPK_CALLBACK_UNAVAILABLE: throw Error(ErrorCode::CallbackUnavailable, "The call cannot use a host callback");
     case HPK_BUSY: throw Error(ErrorCode::Busy, "The plugin has an active invocation");
     case HPK_IO: throw Error(ErrorCode::Io, "A plugin I/O operation failed");
+    case HPK_CANCELLED: throw Error(ErrorCode::Cancelled, "The plugin invocation was cancelled");
     default: throw Error(ErrorCode::Protocol, "The plugin returned an invalid status");
   }
 }
@@ -103,7 +104,9 @@ inline const hpk_plugin_v1& LoadPluginModule(const std::filesystem::path& path, 
   if (!binding || binding->struct_size != sizeof(hpk_plugin_v1) || binding->abi_version != HPK_ABI_VERSION ||
       binding->activation_context_size != sizeof(hpk_plugin_context_v1) ||
       !binding->extensions || !binding->extension_count || binding->extension_count > HPK_MAX_EXTENSIONS ||
-      !binding->activate || !binding->deactivate) {
+      !binding->activate || !binding->deactivate ||
+      ((binding->execution_modes & HPK_WORKER_PROCESS) &&
+       (!binding->cancel_invocation || !binding->release_invocation))) {
     throw Error(ErrorCode::ContractMismatch, "The module has an invalid plugin descriptor");
   }
   for (const auto& entry : std::span(binding->extensions, binding->extension_count)) {

@@ -14,7 +14,6 @@ inline constexpr int WorkerSocket = 3;
 #if defined(__linux__)
 inline constexpr int WorkerModule = 4;
 #endif
-inline constexpr int WorkerViewCallbackSocket = 5;
 
 inline std::array<Handle, 2> WorkerSocketPair() {
   int descriptors[2];

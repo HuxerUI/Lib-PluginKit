@@ -25,7 +25,6 @@ struct IOSRelease {
 
 struct IOSChannels {
   Handle command;
-  Handle callbacks;
 };
 
 std::vector<IOSCandidate> IOSCandidates();
@@ -34,7 +33,7 @@ IOSRelease DescribeIOSRelease(std::string_view bundle, std::stop_token stop);
 IOSRelease ReadIOSRelease(std::string_view bundle, const SocketStream& stream);
 void WriteIOSRelease(const IOSRelease& release, const SocketStream& stream);
 
-// The generation owns the XPC connection and both v1 channels. Closure never waits for a callback on the UI thread.
+// The generation owns the XPC connection and the multiplexed v1 channel. Closure never waits for a callback on the UI thread.
 class IOSSession {
 public:
   explicit IOSSession(std::string_view bundle);
@@ -48,6 +47,7 @@ public:
   void Close() noexcept;
 
   const IOSChannels& Channels() const noexcept { return *channels_; }
+  int CommandSocket() const noexcept { return channels_ ? channels_->command.get() : -1; }
   std::stop_token Disconnection() const noexcept;
 
 private:

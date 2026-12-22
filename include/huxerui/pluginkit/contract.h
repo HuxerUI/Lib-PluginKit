@@ -15,22 +15,31 @@
 ///
 /// Place it on the class definition, as in `class HPK_REMOTE Importer`. Declare a public virtual
 /// destructor and public pure virtual operations with unique names. Operations may return a synchronous
-/// value, void, or HuxerUI Task<T>. Pass arguments to Task methods by value. Synchronous methods can also borrow
-/// supported ordinary values by const reference for the duration of the call.
-/// Declare ordinary values and invocation endpoints in any order. Synchronous methods take InputStream
-/// and OutputStream. Task methods take AsyncInputStream and AsyncOutputStream and can also accept
-/// std::shared_ptr<T> to an HPK_REMOTE interface with Task operations. A null pointer omits that callback.
-/// For ordinary calls, each stream or callback is granted for the invocation that receives it. Await callbacks from
-/// that invocation or an awaited child Task. Access expires at completion or cancellation. Successfully
-/// close every supplied output before returning.
+/// value, void, HuxerUI Task<T>, HuxerUI View (by value on a synchronous extension method), or
+/// Task<Subscription<T>> (headless asynchronous subscription). Pass arguments to Task methods by value.
+/// Synchronous methods can also borrow supported ordinary values by const reference for the duration of the call.
 ///
-/// An extension operation can also return HuxerUI View by value. A worker view connects when it is
-/// mounted. View methods can accept async streams and callback objects by value. In worker mode their
-/// grants belong to that mount and expire on removal or disconnect. Close an output stream when the
-/// view finishes writing to it.
+/// Built-in wire values include bool, fixed-width integers (std::int8_t through std::uint64_t), float, double,
+/// UTF-8 std::string, huxerui::Bytes, std::monostate, scoped fixed-width enum class types, std::vector<T>,
+/// std::optional<T>, std::array<T, N>, std::pair<A, B>, std::tuple<Ts...>, std::map<K, V>, std::unordered_map<K, V>,
+/// std::variant<Ts...>, aggregate structs (with public fields and optional non-virtual helpers / operator== /
+/// nested structs and enums), and custom types with WireCodec<T>.
+///
+/// Declare ordinary values and invocation endpoints in any order. Synchronous methods take InputStream, OutputStream,
+/// optional std::stop_token (on extension interfaces), and may also borrow std::string_view,
+/// std::span<const std::byte>, or const T& for the duration of the call. Task and View methods take AsyncInputStream
+/// and AsyncOutputStream and can also accept std::shared_ptr<T> to an HPK_REMOTE interface with Task operations.
+/// A null pointer omits that callback.
+/// For ordinary calls, each stream or callback is granted for the invocation that receives it; access expires
+/// at completion or cancellation, and every supplied output stream must be closed before returning.
+///
+/// For View and Subscription<T> methods, granted receivers, streams, and authorized host services remain valid
+/// for the lifetime of that retained scope and expire immediately when the scope closes, the handle is released,
+/// or the package stops (in both execution modes).
 ///
 /// Leave operations able to throw so the binding can report failures. The generated identity uses
 /// the qualified C++ name and version 1. The macro expands to an annotation only during SDK generation.
+/// @see HPK_REMOTE_CONTRACT, HPK_CONCURRENT, Subscription
 #if defined(HPK_GENERATOR)
 #define HPK_REMOTE [[clang::annotate("hpk.remote")]]
 #else
@@ -45,6 +54,18 @@
 #define HPK_REMOTE_CONTRACT(id, version) HPK_REMOTE [[clang::annotate("hpk.contract:" id ":" #version)]]
 #else
 #define HPK_REMOTE_CONTRACT(id, version)
+#endif
+
+/// @brief Marks a remote interface or extension method as safe for concurrent in-flight calls on one ExtensionHandle.
+///
+/// By default, calls on different ExtensionHandle instances run concurrently while calls on the same handle
+/// are serialized. Place HPK_CONCURRENT on an HPK_REMOTE class definition to allow concurrent calls across all
+/// its non-View extension methods, or on an individual Task or synchronous extension method declaration.
+/// Concurrent synchronous methods may run concurrently from background threads in both execution modes.
+#if defined(HPK_GENERATOR)
+#define HPK_CONCURRENT [[clang::annotate("hpk.concurrent")]]
+#else
+#define HPK_CONCURRENT
 #endif
 
 namespace huxerui::pluginkit {
@@ -104,11 +125,21 @@ struct ExtensionPoint {
 template<class Interface>
 class ExtensionHandle;
 
-/// @brief Typed handle for calling a host service from a plugin invocation or a mounted view.
+/// @brief Typed handle for calling a host service from a plugin invocation, mounted view, or headless subscription.
 /// @tparam Interface Published service interface with a Contract specialization.
 /// @see GetService()
 template<class Interface>
 class ServiceHandle;
+
+/// @brief Revocable handle for a headless asynchronous subscription returned by an extension method.
+/// @tparam T Optional handshake value returned when the subscription opens, or void.
+/// @see SubscriptionContext
+template<class T = void>
+class Subscription;
+
+/// @brief Plugin-side context passed to a headless Subscription runner or setup callback.
+/// @see Subscription
+class SubscriptionContext;
 
 /// @brief Maps an application value to a supported wire value for IPC.
 /// @tparam T Owning value type used in a published contract.
@@ -142,7 +173,7 @@ enum class ErrorCode : std::uint32_t {
   Disabled,
   /// The registered contract, manifest, or exported descriptor did not match.
   ContractMismatch,
-  /// The manager, extension instance, mounted view, or plugin activation is closed.
+  /// The manager, extension instance, mounted view, subscription, or plugin activation is closed.
   Closed,
   /// A managed call exhausted its time budget, including time in the queue.
   DeadlineExceeded,
@@ -156,19 +187,19 @@ enum class ErrorCode : std::uint32_t {
   PayloadTooLarge,
   /// The installed package was not authorized to call the requested host service.
   ServiceDenied,
-  /// The host service cannot be used from the current invocation or view.
+  /// The host service cannot be used from the current invocation, view, or subscription.
   ServiceUnavailable,
   /// An active host service or receiver callback blocked a manager or worker operation.
   ReentrantCall,
   /// The caller cancelled the operation.
   Cancelled,
-  /// The receiver no longer belongs to an active invocation or view mount.
+  /// The receiver no longer belongs to an active invocation, view mount, or subscription.
   ReceiverClosed,
   /// The selected execution mode is unavailable for this package or contract.
   UnsupportedMode,
   /// A synchronous call attempted a host callback that requires an asynchronous call or an in-process caller.
   CallbackUnavailable,
-  /// A synchronous call could not enter a busy plugin, or a package repair requires an inactive plugin.
+  /// A synchronous call entered a busy handle, a concurrency or scope callback quota was reached, or a package repair requires an inactive plugin.
   Busy,
   /// The plugin provides several factories at the requested extension point.
   Ambiguous,

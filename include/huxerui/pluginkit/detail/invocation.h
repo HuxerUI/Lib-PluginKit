@@ -9,9 +9,12 @@
 #include <huxerui/pluginkit/detail/wire.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stop_token>
+#include <utility>
 #include <vector>
 
 namespace huxerui::pluginkit {
@@ -34,20 +37,38 @@ struct CurrentTaskExecution {
 
 using TaskExecution = std::weak_ptr<huxerui::detail::TaskExecution>;
 
-/// @brief Dispatches host requests for the view that owns this environment.
+class CallGrants;
+
+/// @brief Dispatches host requests for a mounted View or headless Subscription scope.
 class ViewEndpoint {
 public:
   virtual ~ViewEndpoint() = default;
 
   /// Calls a service when slot is zero, or the receiver granted at that parameter position.
-  virtual Task<Bytes> Call(std::uint32_t slot, ContractInfo contract, std::uint32_t operation, Bytes payload) = 0;
+  virtual Task<Bytes> Call(std::uint32_t slot, ContractInfo contract, std::uint32_t operation, Bytes payload,
+                           std::shared_ptr<CallGrants> stream_grants = {}) = 0;
 
-  /// Runs a stream operation on a worker view's granted stream. In-process views hold their streams directly.
+  /// Runs a stream operation on a retained scope's granted stream.
   virtual Task<IoResult<Bytes>> Stream(std::uint32_t, std::uint32_t, std::size_t, Bytes) {
-    throw Error(ErrorCode::Closed, "The view has no granted stream endpoint");
+    throw Error(ErrorCode::Closed, "The scope has no granted stream endpoint");
     co_return IoResult<Bytes>(Bytes{});
   }
+
+  /// Cooperative stop token triggered when the scope closes.
+  virtual std::stop_token StopToken() const noexcept { return {}; }
+  /// Marshals a callable onto the owning application thread (safe from any thread).
+  virtual void Post(std::function<void()> work) const { (void)work; }
+  /// Starts a coroutine managed by this scope on the owning application thread.
+  virtual TaskHandle Launch(Task<void>) const {
+    throw Error(ErrorCode::Closed, "The scope cannot launch tasks");
+  }
+  /// Records a background worker lease that must release before instance teardown completes.
+  virtual void TrackBackground(std::shared_ptr<void>) const {}
+  /// Voluntarily closes the scope from the plugin side with an optional error.
+  virtual void End(std::optional<Error>) const noexcept {}
 };
+
+using ScopeEndpoint = ViewEndpoint;
 
 struct ViewServices {
   std::shared_ptr<ViewEndpoint> endpoint;
@@ -71,11 +92,12 @@ inline std::shared_ptr<ViewEndpoint> CurrentViewEndpoint() {
   return FindViewEndpointInEnvironment();
 }
 
-/// @brief Worker callback table and token for an invocation or view mount.
+/// @brief Worker callback table and token for an invocation or retained scope.
 struct HostInvocation {
   const hpk_host_v1* host = nullptr;
   std::uint64_t id = 0;
   TaskExecution execution;
+  std::uint32_t scope_id = 0;
 };
 
 inline bool SameExecution(const TaskExecution& left, const TaskExecution& right) noexcept {
@@ -111,7 +133,8 @@ public:
   std::uint32_t Slot() const noexcept { return receiver_; }
 
   void Start(ContractInfo service, std::uint32_t operation, std::span<const std::byte> request,
-             const TaskExecution& execution, CallbackCompletion<Bytes> complete) const {
+             const TaskExecution& execution, CallbackCompletion<Bytes> complete,
+             hpk_stream_dispatch_v1 stream_dispatch = nullptr, void* stream_user = nullptr) const {
     if (!invocation_.host || (!mounted_ && !SameExecution(execution, invocation_.execution))) {
       const auto code = receiver_ ? ErrorCode::ReceiverClosed : ErrorCode::ServiceUnavailable;
       throw Error(code, "The proxy is outside its owning invocation");
@@ -121,11 +144,49 @@ public:
     const auto status = invocation_.host->call(invocation_.id, receiver_, service.id.data(), service.version,
                                            service.fingerprint.data(), operation,
                                            reinterpret_cast<const std::uint8_t*>(request.data()),
-                                           static_cast<std::uint32_t>(request.size()), Complete, completion);
+                                           static_cast<std::uint32_t>(request.size()),
+                                           stream_dispatch, stream_user, Complete, completion);
     if (status) {
       delete completion;
       throw Error(static_cast<ErrorCode>(status), "The worker rejected the host callback");
     }
+  }
+
+  Bytes StartSync(ContractInfo service, std::uint32_t operation, std::span<const std::byte> request) const {
+    if (!invocation_.host) {
+      const auto code = receiver_ ? ErrorCode::ReceiverClosed : ErrorCode::ServiceUnavailable;
+      throw Error(code, "The proxy is outside its owning invocation");
+    }
+    if (request.size() > MaxPayload) throw Error(ErrorCode::PayloadTooLarge, "Host callback request exceeds the byte limit");
+    struct Reply {
+      std::mutex mutex;
+      std::condition_variable ready;
+      std::optional<Bytes> result;
+      std::exception_ptr error;
+
+      static void HPK_CALL Complete(void* user, std::uint32_t status, hpk_buffer_v1 buffer) noexcept {
+        auto& reply = *static_cast<Reply*>(user);
+        std::lock_guard lock(reply.mutex);
+        try {
+          reply.result.emplace(ReadReply(status, buffer));
+        } catch (...) {
+          reply.error = std::current_exception();
+        }
+        reply.ready.notify_one();
+      }
+    } reply;
+    const auto status = invocation_.host->call(invocation_.id, receiver_, service.id.data(), service.version,
+                                               service.fingerprint.data(), operation,
+                                               reinterpret_cast<const std::uint8_t*>(request.data()),
+                                               static_cast<std::uint32_t>(request.size()),
+                                               nullptr, nullptr, Reply::Complete, &reply);
+    if (status) {
+      throw Error(static_cast<ErrorCode>(status), "The worker rejected the host callback");
+    }
+    std::unique_lock lock(reply.mutex);
+    reply.ready.wait(lock, [&] { return reply.result || reply.error; });
+    if (reply.error) std::rethrow_exception(reply.error);
+    return std::move(*reply.result);
   }
 
 private:
@@ -166,6 +227,7 @@ struct Invocation {
   std::shared_ptr<void> (*find_service)(void*, ContractInfo) = nullptr;
   std::stop_token stop;
   ViewEndpointLookup find_view_endpoint = nullptr;
+  void (*track_background)(void*, std::shared_ptr<void>) = nullptr;
 };
 
 inline thread_local const Invocation* synchronous_invocation = nullptr;
@@ -181,6 +243,29 @@ public:
 
 private:
   const Invocation* call_;
+};
+
+// Binds synchronous_invocation for worker-dispatched synchronous methods so synchronous HostService calls resolve.
+class SynchronousInvocationScope {
+public:
+  explicit SynchronousInvocationScope(HostInvocation host_invocation, std::stop_token stop = {}) {
+    if (host_invocation.host && host_invocation.host->call) {
+      invocation_.worker = HostEndpoint::Mounted(host_invocation, 0);
+      invocation_.stop = std::move(stop);
+      previous_ = std::exchange(synchronous_invocation, &invocation_);
+      active_ = true;
+    }
+  }
+  ~SynchronousInvocationScope() {
+    if (active_) synchronous_invocation = previous_;
+  }
+  SynchronousInvocationScope(const SynchronousInvocationScope&) = delete;
+  SynchronousInvocationScope& operator=(const SynchronousInvocationScope&) = delete;
+
+private:
+  Invocation invocation_{};
+  const Invocation* previous_ = nullptr;
+  bool active_ = false;
 };
 
 // Synchronous entry points bind the context only for the duration of their C++ stack call.
@@ -222,14 +307,17 @@ Result DecodeResult(std::span<const std::byte> payload) {
 }
 
 template<class Result, class Interface>
-Task<Result> InvokeHost(HostEndpoint endpoint, ContractInfo contract, std::uint32_t operation, Bytes request) {
+Task<Result> InvokeHost(HostEndpoint endpoint, ContractInfo contract, std::uint32_t operation, Bytes request,
+                        std::shared_ptr<CallGrants> stream_grants = {},
+                        hpk_stream_dispatch_v1 stream_dispatch = nullptr) {
   if (auto view = endpoint.View()) {
-    auto result = co_await view->Call(endpoint.Slot(), contract, operation, std::move(request));
+    auto result = co_await view->Call(endpoint.Slot(), contract, operation, std::move(request), std::move(stream_grants));
     co_return DecodeResult<Result, Interface>(result);
   }
   auto execution = co_await CurrentTaskExecution{};
   auto response = co_await AwaitCallback<Bytes>([&](CallbackCompletion<Bytes> complete) {
-    endpoint.Start(contract, operation, request, execution, std::move(complete));
+    endpoint.Start(contract, operation, request, execution, std::move(complete),
+                   stream_dispatch, stream_grants.get());
     return std::function<void()>{};
   });
   co_return DecodeResult<Result, Interface>(response);

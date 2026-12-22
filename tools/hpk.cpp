@@ -10,6 +10,7 @@
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -100,19 +101,35 @@ struct Field {
   Type type;
 };
 
+struct Enumerator {
+  std::string name;
+  std::int64_t signed_value = 0;
+  std::uint64_t unsigned_value = 0;
+};
+
+struct EnumCodec {
+  std::string underlying_cpp;
+  std::string underlying_wire;
+  bool is_unsigned = false;
+  std::vector<Enumerator> values;
+};
+
 struct ValueCodec {
   std::string cpp;
   std::vector<Field> fields;
   std::optional<Type> representation;
+  std::optional<EnumCodec> enumeration;
 };
 
-enum class ParameterKind { Value, Stream, Receiver };
+enum class ParameterKind { Value, Stream, Receiver, StopToken };
+enum class BorrowedView { None, StringView, ByteSpan };
 
 struct Parameter {
   ParameterKind kind;
   Type type;
   std::string name;
   bool reference = false;
+  BorrowedView view = BorrowedView::None;
   fs::path receiver_source;
   std::string receiver_schema;
 };
@@ -123,15 +140,41 @@ struct Operation {
   std::vector<Parameter> parameters;
   bool async;
   bool is_const;
+  bool concurrent = false;
+  std::optional<Type> subscription_value;
 
   bool ReturnsView() const { return response.wire == "View"; }
+  bool ReturnsSubscription() const { return subscription_value.has_value(); }
 
   bool HasStreams() const {
     return std::ranges::any_of(parameters, [](const auto& p) { return p.kind == ParameterKind::Stream; });
   }
 
+  bool HasReceivers() const {
+    return std::ranges::any_of(parameters, [](const auto& p) { return p.kind == ParameterKind::Receiver; });
+  }
+
+  bool HasStopToken() const {
+    return std::ranges::any_of(parameters, [](const auto& p) { return p.kind == ParameterKind::StopToken; });
+  }
+
   bool HasGrants() const {
-    return std::ranges::any_of(parameters, [](const auto& p) { return p.kind != ParameterKind::Value; });
+    return std::ranges::any_of(parameters, [](const auto& p) {
+      return p.kind == ParameterKind::Stream || p.kind == ParameterKind::Receiver;
+    });
+  }
+
+  std::size_t WireParameterCount() const {
+    return static_cast<std::size_t>(std::ranges::count_if(parameters, [](const auto& p) {
+      return p.kind != ParameterKind::StopToken;
+    }));
+  }
+
+  std::string StopTokenArgument() const {
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+      if (parameters[i].kind == ParameterKind::StopToken) return "arg" + std::to_string(i + 1);
+    }
+    return "{}";
   }
 };
 
@@ -159,6 +202,12 @@ CXType PluginKitArgument(CXType type, std::string_view name) {
 bool IsRemote(CXCursor cursor) {
   return std::ranges::any_of(Children(cursor), [](CXCursor child) {
     return child.kind == CXCursor_AnnotateAttr && Name(child) == "hpk.remote";
+  });
+}
+
+bool IsConcurrent(CXCursor cursor) {
+  return std::ranges::any_of(Children(cursor), [](CXCursor child) {
+    return child.kind == CXCursor_AnnotateAttr && Name(child) == "hpk.concurrent";
   });
 }
 
@@ -214,14 +263,29 @@ struct StandardValue {
   std::string_view wire;
 };
 
-constexpr std::array<StandardValue, 5> StandardValues{{
-    {"int32_t", "int32_t"}, {"uint32_t", "uint32_t"}, {"int64_t", "int64_t"}, {"uint64_t", "uint64_t"},
+// Resolved against <cstdint> typedefs so fixed-width enum underlying types match identically on LP64 and LLP64.
+struct EnumIntegerValue {
+  std::string_view name;
+  bool is_unsigned;
+};
+
+constexpr std::array<StandardValue, 9> StandardValues{{
+    {"int8_t", "int8_t"}, {"uint8_t", "uint8_t"},
+    {"int16_t", "int16_t"}, {"uint16_t", "uint16_t"},
+    {"int32_t", "int32_t"}, {"uint32_t", "uint32_t"},
+    {"int64_t", "int64_t"}, {"uint64_t", "uint64_t"},
     {"string", "text"},
+}};
+
+constexpr std::array<EnumIntegerValue, 8> EnumIntegerValues{{
+    {"int8_t", false}, {"uint8_t", true}, {"int16_t", false}, {"uint16_t", true},
+    {"int32_t", false}, {"uint32_t", true}, {"int64_t", false}, {"uint64_t", true},
 }};
 
 struct WireDefinitions {
   std::vector<CodecDefinition> codecs;
   std::array<CXType, StandardValues.size()> values{};
+  std::array<CXType, EnumIntegerValues.size()> enum_integers{};
 };
 
 void FindWireDefinitions(CXCursor scope, WireDefinitions& definitions) {
@@ -236,13 +300,19 @@ void FindWireDefinitions(CXCursor scope, WireDefinitions& definitions) {
       if (value.kind != CXType_Invalid) definitions.codecs.push_back({Clang().clang_getCanonicalType(value), cursor});
     } else if (cursor.kind == CXCursor_TypedefDecl || cursor.kind == CXCursor_TypeAliasDecl) {
       const auto name = Name(cursor);
-      const auto value = std::ranges::find(StandardValues, name, &StandardValue::name);
-      if (value == StandardValues.end()) continue;
       // Some standard libraries make the C integer typedefs visible in std with using declarations.
       const bool global_integer = name != "string" && Clang().clang_getCursorSemanticParent(cursor).kind == CXCursor_TranslationUnit &&
           Clang().clang_Location_isInSystemHeader(Clang().clang_getCursorLocation(cursor));
-      if (global_integer || StandardTemplateName(cursor) == "std::" + name) {
-        definitions.values[value - StandardValues.begin()] = Clang().clang_getCanonicalType(Clang().clang_getCursorType(cursor));
+      const bool in_std = global_integer || StandardTemplateName(cursor) == "std::" + name;
+      if (!in_std) continue;
+      const auto canonical = Clang().clang_getCanonicalType(Clang().clang_getCursorType(cursor));
+      if (const auto value = std::ranges::find(StandardValues, name, &StandardValue::name);
+          value != StandardValues.end()) {
+        definitions.values[value - StandardValues.begin()] = canonical;
+      }
+      if (const auto integer = std::ranges::find(EnumIntegerValues, name, &EnumIntegerValue::name);
+          integer != EnumIntegerValues.end()) {
+        definitions.enum_integers[integer - EnumIntegerValues.begin()] = canonical;
       }
     }
   }
@@ -262,8 +332,23 @@ Json DescribeRecord(const ValueCodec& record) {
   return {{"name", record.cpp.substr(2)}, {"fields", std::move(fields)}};
 }
 
+Json DescribeEnum(const ValueCodec& codec) {
+  const auto& enumeration = *codec.enumeration;
+  auto values = Json::array();
+  for (const auto& item : enumeration.values) {
+    if (enumeration.is_unsigned) {
+      values.push_back({{"name", item.name}, {"value", item.unsigned_value}});
+    } else {
+      values.push_back({{"name", item.name}, {"value", item.signed_value}});
+    }
+  }
+  return {{"name", codec.cpp.substr(2)}, {"underlying", enumeration.underlying_wire}, {"values", std::move(values)}};
+}
+
 std::optional<Type> BuiltinWireType(CXType type, const WireDefinitions& definitions) {
   if (type.kind == CXType_Bool) return Type{"bool", "bool"};
+  if (type.kind == CXType_Float) return Type{"float", "float32"};
+  if (type.kind == CXType_Double) return Type{"double", "float64"};
   for (std::size_t i = 0; i < StandardValues.size(); ++i) {
     if (definitions.values[i].kind != CXType_Invalid && Clang().clang_equalTypes(type, definitions.values[i])) {
       const auto& value = StandardValues[i];
@@ -273,11 +358,77 @@ std::optional<Type> BuiltinWireType(CXType type, const WireDefinitions& definiti
   return std::nullopt;
 }
 
+CXType TemplateTypeArg(CXType type, CXType canonical, unsigned index) {
+  auto arg = Clang().clang_Type_getTemplateArgumentAsType(type, index);
+  if (arg.kind == CXType_Invalid) arg = Clang().clang_Type_getTemplateArgumentAsType(canonical, index);
+  return arg;
+}
+
+bool IsStdByte(CXType type) {
+  const auto canonical = Clang().clang_getCanonicalType(type);
+  return canonical.kind == CXType_Enum &&
+      StandardTemplateName(Clang().clang_getTypeDeclaration(canonical)) == "std::byte";
+}
+
+bool IsStringView(CXType canonical) {
+  if (canonical.kind != CXType_Record) return false;
+  const auto decl = Clang().clang_getTypeDeclaration(canonical);
+  if (StandardTemplateName(decl) != "std::basic_string_view") return false;
+  if (Clang().clang_Type_getNumTemplateArguments(canonical) != 2) return false;
+  const auto ch = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(canonical, 0));
+  const auto traits = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(canonical, 1));
+  return (ch.kind == CXType_Char_S || ch.kind == CXType_Char_U) &&
+      StandardTemplateName(Clang().clang_getTypeDeclaration(traits)) == "std::char_traits";
+}
+
+bool IsByteSpan(CXType canonical) {
+  if (canonical.kind != CXType_Record) return false;
+  const auto decl = Clang().clang_getTypeDeclaration(canonical);
+  if (StandardTemplateName(decl) != "std::span") return false;
+  const auto elem = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(canonical, 0));
+  if (!Clang().clang_isConstQualifiedType(elem) || Clang().clang_isVolatileQualifiedType(elem) || !IsStdByte(elem)) {
+    return false;
+  }
+  if (Clang().clang_Cursor_getNumTemplateArguments(decl) < 2 ||
+      Clang().clang_Cursor_getTemplateArgumentKind(decl, 1) != CXTemplateArgumentKind_Integral) {
+    return false;
+  }
+  return Clang().clang_Cursor_getTemplateArgumentUnsignedValue(decl, 1) == std::dynamic_extent;
+}
+
+bool IsStopToken(CXType canonical) {
+  return canonical.kind == CXType_Record &&
+      StandardTemplateName(Clang().clang_getTypeDeclaration(canonical)) == "std::stop_token";
+}
+
+bool IsNamedContractScope(CXCursor declaration) {
+  auto cur = declaration;
+  for (auto parent = Clang().clang_getCursorSemanticParent(cur);
+       parent.kind != CXCursor_TranslationUnit;
+       cur = parent, parent = Clang().clang_getCursorSemanticParent(parent)) {
+    if (parent.kind == CXCursor_Namespace) {
+      if (Name(parent).empty()) return false;
+    } else if (parent.kind == CXCursor_StructDecl || parent.kind == CXCursor_ClassDecl) {
+      if (Name(parent).empty() || !Clang().clang_Cursor_isNull(Clang().clang_getSpecializedCursorTemplate(parent)) ||
+          Clang().clang_getCXXAccessSpecifier(cur) != CX_CXXPublic) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 class Schema {
 public:
   Schema(CXCursor interface, const WireDefinitions& definitions, bool receiver = false)
       : interface_name(QualifiedName(interface)), definitions_(definitions) {
     if (!IsRemote(interface)) Reject(interface, "Mark the interface class with HPK_REMOTE");
+    const bool interface_concurrent = IsConcurrent(interface);
+    if (receiver && interface_concurrent) {
+      Reject(interface, "HPK_CONCURRENT is only valid on extension interfaces");
+    }
     bool destructor = false;
     std::set<std::string> names;
     for (const auto cursor : Children(interface)) {
@@ -319,13 +470,40 @@ public:
                    Clang().clang_isVolatileQualifiedType(canonical_result))) {
         Reject(cursor, "Return View by value as a synchronous extension operation");
       }
-      const auto response = view ? Type{"::huxerui::View", "View"} : canonical_result.kind == CXType_Void
-          ? Type{"void", "void"} : ReadType(result, cursor, 0);
-      Operation operation{name, response,
-                          {}, async, Clang().clang_CXXMethod_isConst(cursor) != 0};
+      const auto sub_arg = PluginKitArgument(result, "huxerui::pluginkit::Subscription");
+      const bool subscription = sub_arg.kind != CXType_Invalid;
+      if (subscription && (!async || receiver)) {
+        Reject(cursor, "Return Subscription<T> inside a Task on an extension operation");
+      }
+      const bool method_concurrent = IsConcurrent(cursor);
+      if (method_concurrent && (receiver || view)) {
+        Reject(cursor, "HPK_CONCURRENT applies only to extension operations");
+      }
+      Type response;
+      std::optional<Type> subscription_value;
+      if (view) {
+        response = Type{"::huxerui::View", "View"};
+      } else if (subscription) {
+        const auto canonical_sub = Clang().clang_getCanonicalType(sub_arg);
+        auto inner = canonical_sub.kind == CXType_Void ? Type{"void", "void"} : ReadType(sub_arg, cursor, 0);
+        response = Type{"::huxerui::pluginkit::Subscription<" + inner.cpp + ">",
+                        "Subscription<" + inner.wire + ">"};
+        subscription_value = std::move(inner);
+      } else if (canonical_result.kind == CXType_Void) {
+        response = Type{"void", "void"};
+      } else {
+        response = ReadType(result, cursor, 0);
+      }
+      Operation operation{name, std::move(response), {}, async, Clang().clang_CXXMethod_isConst(cursor) != 0,
+                          !view && (interface_concurrent || method_concurrent), std::move(subscription_value)};
+      bool has_stop_token = false;
       for (int index = 0; index < count; ++index) {
         const auto argument = Clang().clang_Cursor_getArgument(cursor, index);
         auto parameter = ReadParameter(argument, interface, async, receiver, view);
+        if (parameter.kind == ParameterKind::StopToken) {
+          if (has_stop_token) Reject(argument, "An operation may declare at most one std::stop_token parameter");
+          has_stop_token = true;
+        }
         operation.parameters.push_back(std::move(parameter));
       }
       operations.push_back(std::move(operation));
@@ -339,9 +517,11 @@ public:
       auto parameters = Json::array();
       for (const auto& parameter : method.parameters) {
         const auto kind = parameter.kind == ParameterKind::Stream ? "stream"
-            : parameter.kind == ParameterKind::Receiver ? "receiver" : "value";
+            : parameter.kind == ParameterKind::Receiver ? "receiver"
+            : parameter.kind == ParameterKind::StopToken ? "stop_token" : "value";
         Json item{{"name", parameter.name}, {"kind", kind}, {"type", parameter.type.wire}};
         if (parameter.reference) item["const_ref"] = true;
+        if (parameter.view != BorrowedView::None) item["view"] = true;
         if (!parameter.receiver_schema.empty()) item["schema"] = parameter.receiver_schema;
         parameters.push_back(std::move(item));
       }
@@ -349,12 +529,17 @@ public:
                          {"parameters", std::move(parameters)}, {"response", method.response.wire}});
       if (method.async) methods.back()["async"] = true;
       if (method.is_const) methods.back()["const"] = true;
+      if (method.concurrent) methods.back()["concurrent"] = true;
     }
     auto types = Json::array();
+    auto enums = Json::array();
     for (const auto& codec : value_codecs) {
-      if (!codec.representation) types.push_back(DescribeRecord(codec));
+      if (codec.enumeration) enums.push_back(DescribeEnum(codec));
+      else if (!codec.representation) types.push_back(DescribeRecord(codec));
     }
-    return {{"id", id}, {"version", version}, {"operations", std::move(methods)}, {"records", std::move(types)}};
+    Json result{{"id", id}, {"version", version}, {"operations", std::move(methods)}, {"records", std::move(types)}};
+    if (!enums.empty()) result["enums"] = std::move(enums);
+    return result;
   }
 
   std::string interface_name;
@@ -365,6 +550,28 @@ private:
   Parameter ReadParameter(CXCursor argument, CXCursor interface, bool async, bool receiver, bool view) {
     auto type = Clang().clang_getCursorType(argument);
     const auto canonical = Clang().clang_getCanonicalType(type);
+    if (IsStopToken(canonical)) {
+      if (async || receiver || view || Clang().clang_isConstQualifiedType(canonical) ||
+          Clang().clang_isVolatileQualifiedType(canonical)) {
+        Reject(argument, "Pass std::stop_token by value only on synchronous extension operations");
+      }
+      return {ParameterKind::StopToken, {"std::stop_token", "stop_token"}, Name(argument), false,
+              BorrowedView::None, {}, {}};
+    }
+    if (IsStringView(canonical)) {
+      if (async || Clang().clang_isVolatileQualifiedType(canonical)) {
+        Reject(argument, "std::string_view parameters are supported only on synchronous operations");
+      }
+      return {ParameterKind::Value, {"std::string", "text"}, Name(argument), false,
+              BorrowedView::StringView, {}, {}};
+    }
+    if (IsByteSpan(canonical)) {
+      if (async || Clang().clang_isVolatileQualifiedType(canonical)) {
+        Reject(argument, "std::span<const std::byte> parameters are supported only on synchronous operations");
+      }
+      return {ParameterKind::Value, {"::huxerui::Bytes", "bytes"}, Name(argument), false,
+              BorrowedView::ByteSpan, {}, {}};
+    }
     const auto stream = StreamType(type);
     if (!stream.empty()) {
       if (receiver) Reject(argument, "Invocation callbacks accept only ordinary values");
@@ -372,7 +579,7 @@ private:
           stream.starts_with("Async") != (async || view)) {
         Reject(argument, "Pass ordinary streams by value to synchronous calls and async streams to Task or View operations");
       }
-      return {ParameterKind::Stream, {stream, stream}, Name(argument), false, {}, {}};
+      return {ParameterKind::Stream, {stream, stream}, Name(argument), false, BorrowedView::None, {}, {}};
     }
 
     const auto callback = PluginKitArgument(type, "std::shared_ptr");
@@ -387,8 +594,8 @@ private:
       }
       const Schema reflected(declaration, definitions_, true);
       const auto shape = reflected.Describe(reflected.interface_name, 1).dump();
-      return {ParameterKind::Receiver, {"::" + reflected.interface_name, reflected.interface_name}, Name(argument), false,
-              CursorPath(file), Sha256(AsBytes(shape))};
+      return {ParameterKind::Receiver, {"::" + reflected.interface_name, reflected.interface_name}, Name(argument),
+              false, BorrowedView::None, CursorPath(file), Sha256(AsBytes(shape))};
     }
 
     const auto reference = canonical.kind == CXType_LValueReference;
@@ -399,7 +606,8 @@ private:
         Reject(argument, "A borrowed argument must be a const reference to an ordinary value");
       }
     }
-    return {ParameterKind::Value, ReadType(Clang().clang_getUnqualifiedType(type), argument, 0), Name(argument), reference, {}, {}};
+    return {ParameterKind::Value, ReadType(Clang().clang_getUnqualifiedType(type), argument, 0), Name(argument),
+            reference, BorrowedView::None, {}, {}};
   }
 
   std::optional<Type> ReadMapping(CXType canonical, CXCursor origin, unsigned depth) {
@@ -425,7 +633,7 @@ private:
     if (!visiting_.insert(cpp).second) Reject(origin, "Recursive WireCodec for '" + name + "'");
     auto wire = ReadType(Clang().clang_getTypedefDeclUnderlyingType(*alias), origin, depth + 1);
     Type result{cpp, "codec<" + name + "," + wire.wire + ">"};
-    value_codecs.push_back({cpp, {}, std::move(wire)});
+    value_codecs.push_back({cpp, {}, std::move(wire), std::nullopt});
     visiting_.erase(cpp);
     return result;
   }
@@ -441,19 +649,105 @@ private:
     const auto declaration = Clang().clang_getTypeDeclaration(canonical);
     const auto name = StandardTemplateName(declaration);
 
+    if (name == "std::monostate") {
+      return {"std::monostate", "monostate"};
+    }
     if (name == "std::vector" || name == "std::optional") {
-      auto element = Clang().clang_Type_getTemplateArgumentAsType(type, 0);
-      if (element.kind == CXType_Invalid) element = Clang().clang_Type_getTemplateArgumentAsType(canonical, 0);
+      auto element = TemplateTypeArg(type, canonical, 0);
       if (name == "std::vector") {
         const auto allocator = Clang().clang_Type_getTemplateArgumentAsType(canonical, 1);
         if (StandardTemplateName(Clang().clang_getTypeDeclaration(allocator)) != "std::allocator") {
           Reject(origin, "A vector must use the standard allocator");
         }
+        if (IsStdByte(element)) {
+          return {"::huxerui::Bytes", "bytes"};
+        }
       }
       const auto nested = ReadType(element, origin, depth + 1);
       return {name + "<" + nested.cpp + ">", name.substr(5) + "<" + nested.wire + ">"};
     }
-    if (canonical.kind == CXType_Record && declaration.kind == CXCursor_StructDecl &&
+    if (name == "std::array") {
+      auto element = TemplateTypeArg(type, canonical, 0);
+      if (Clang().clang_Cursor_getNumTemplateArguments(declaration) < 2 ||
+          Clang().clang_Cursor_getTemplateArgumentKind(declaration, 1) != CXTemplateArgumentKind_Integral) {
+        Reject(origin, "Cannot determine std::array extent");
+      }
+      const auto extent = Clang().clang_Cursor_getTemplateArgumentUnsignedValue(declaration, 1);
+      if (extent > MaxArrayItems) Reject(origin, "std::array extent exceeds the wire item limit");
+      if (IsStdByte(element)) {
+        return {"std::array<std::byte, " + std::to_string(extent) + ">", "bytes[" + std::to_string(extent) + "]"};
+      }
+      const auto nested = ReadType(element, origin, depth + 1);
+      return {"std::array<" + nested.cpp + ", " + std::to_string(extent) + ">",
+              "array<" + nested.wire + "," + std::to_string(extent) + ">"};
+    }
+    if (name == "std::pair") {
+      const auto first = ReadType(TemplateTypeArg(type, canonical, 0), origin, depth + 1);
+      const auto second = ReadType(TemplateTypeArg(type, canonical, 1), origin, depth + 1);
+      return {"std::pair<" + first.cpp + ", " + second.cpp + ">", "pair<" + first.wire + "," + second.wire + ">"};
+    }
+    if (name == "std::tuple" || name == "std::variant") {
+      const int n_ty = Clang().clang_Type_getNumTemplateArguments(type);
+      const int n = n_ty >= 0 ? n_ty : Clang().clang_Type_getNumTemplateArguments(canonical);
+      if (n < (name == "std::variant" ? 1 : 0) || n > 64) {
+        Reject(origin, name + " must have between " + std::string(name == "std::variant" ? "1" : "0") +
+                       " and 64 template arguments");
+      }
+      std::string cpp_args;
+      std::string wire_args;
+      for (int i = 0; i < n; ++i) {
+        const auto item = ReadType(TemplateTypeArg(type, canonical, static_cast<unsigned>(i)), origin, depth + 1);
+        if (i != 0) {
+          cpp_args += ", ";
+          wire_args += ",";
+        }
+        cpp_args += item.cpp;
+        wire_args += item.wire;
+      }
+      return {name + "<" + cpp_args + ">", name.substr(5) + "<" + wire_args + ">"};
+    }
+    if (name == "std::map") {
+      const auto key_type = TemplateTypeArg(type, canonical, 0);
+      const auto val_type = TemplateTypeArg(type, canonical, 1);
+      const auto cmp = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(canonical, 2));
+      const auto alloc = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(canonical, 3));
+      const auto cmp_decl = Clang().clang_getTypeDeclaration(cmp);
+      const auto cmp_arg = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(cmp, 0));
+      if (StandardTemplateName(cmp_decl) != "std::less" ||
+          !Clang().clang_equalTypes(cmp_arg, Clang().clang_getCanonicalType(key_type)) ||
+          StandardTemplateName(Clang().clang_getTypeDeclaration(alloc)) != "std::allocator") {
+        Reject(origin, "std::map must use the default comparator and allocator");
+      }
+      const auto key = ReadType(key_type, origin, depth + 1);
+      const auto val = ReadType(val_type, origin, depth + 1);
+      return {"std::map<" + key.cpp + ", " + val.cpp + ">", "map<" + key.wire + "," + val.wire + ">"};
+    }
+    if (name == "std::unordered_map") {
+      const auto key_type = TemplateTypeArg(type, canonical, 0);
+      const auto val_type = TemplateTypeArg(type, canonical, 1);
+      const auto hash = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(canonical, 2));
+      const auto eq = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(canonical, 3));
+      const auto alloc = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(canonical, 4));
+      const auto hash_arg = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(hash, 0));
+      const auto eq_arg = Clang().clang_getCanonicalType(Clang().clang_Type_getTemplateArgumentAsType(eq, 0));
+      const auto canonical_key = Clang().clang_getCanonicalType(key_type);
+      if (StandardTemplateName(Clang().clang_getTypeDeclaration(hash)) != "std::hash" ||
+          !Clang().clang_equalTypes(hash_arg, canonical_key) ||
+          StandardTemplateName(Clang().clang_getTypeDeclaration(eq)) != "std::equal_to" ||
+          !Clang().clang_equalTypes(eq_arg, canonical_key) ||
+          StandardTemplateName(Clang().clang_getTypeDeclaration(alloc)) != "std::allocator") {
+        Reject(origin, "std::unordered_map must use the default hash, equality comparator, and allocator");
+      }
+      const auto key = ReadType(key_type, origin, depth + 1);
+      const auto val = ReadType(val_type, origin, depth + 1);
+      return {"std::unordered_map<" + key.cpp + ", " + val.cpp + ">",
+              "unordered_map<" + key.wire + "," + val.wire + ">"};
+    }
+    if (canonical.kind == CXType_Enum) {
+      return ReadEnum(declaration, origin);
+    }
+    if (canonical.kind == CXType_Record &&
+        (declaration.kind == CXCursor_StructDecl || declaration.kind == CXCursor_ClassDecl) &&
         Clang().clang_Cursor_isNull(Clang().clang_getSpecializedCursorTemplate(declaration))) {
       const auto record = QualifiedName(declaration);
       ReadRecord(declaration, record, depth);
@@ -462,21 +756,69 @@ private:
     Reject(origin, "Unsupported wire type '" + Text(Clang().clang_getTypeSpelling(type)) + "'");
   }
 
+  Type ReadEnum(CXCursor declaration, CXCursor origin) {
+    const auto record = QualifiedName(declaration);
+    if (!Clang().clang_isCursorDefinition(declaration) || !Clang().clang_EnumDecl_isScoped(declaration) ||
+        record.empty() || record.starts_with("::") || !IsNamedContractScope(declaration)) {
+      Reject(origin, "Use a named scoped enum class defined at namespace or public record scope in a shared contract header");
+    }
+    const auto underlying = Clang().clang_getCanonicalType(Clang().clang_getEnumDeclIntegerType(declaration));
+    std::optional<EnumIntegerValue> integer;
+    for (std::size_t i = 0; i < EnumIntegerValues.size(); ++i) {
+      if (definitions_.enum_integers[i].kind != CXType_Invalid &&
+          Clang().clang_equalTypes(underlying, definitions_.enum_integers[i])) {
+        integer = EnumIntegerValues[i];
+        break;
+      }
+    }
+    if (!integer) {
+      Reject(origin, "Scoped enum '" + record + "' must use a fixed-width integer underlying type");
+    }
+    const auto cpp = "::" + record;
+    const auto wire = "enum<" + record + "," + std::string(integer->name) + ">";
+    if (std::ranges::find(value_codecs, cpp, &ValueCodec::cpp) != value_codecs.end()) {
+      return {cpp, wire};
+    }
+    EnumCodec codec{"std::" + std::string(integer->name), std::string(integer->name), integer->is_unsigned, {}};
+    for (const auto child : Children(declaration)) {
+      if (child.kind != CXCursor_EnumConstantDecl) continue;
+      if (integer->is_unsigned) {
+        codec.values.push_back({Name(child), 0, Clang().clang_getEnumConstantDeclUnsignedValue(child)});
+      } else {
+        codec.values.push_back({Name(child), Clang().clang_getEnumConstantDeclValue(child), 0});
+      }
+    }
+    if (codec.values.empty()) {
+      Reject(origin, "Scoped enum '" + record + "' must declare at least one enumerator");
+    }
+    value_codecs.push_back({cpp, {}, std::nullopt, std::move(codec)});
+    return {cpp, wire};
+  }
+
   void ReadRecord(CXCursor declaration, const std::string& name, unsigned depth) {
-    const auto parent = Clang().clang_getCursorSemanticParent(declaration);
     if (!Clang().clang_isCursorDefinition(declaration) || name.empty() || name.starts_with("::") ||
-        (parent.kind != CXCursor_TranslationUnit && parent.kind != CXCursor_Namespace)) {
-      Reject(declaration, "Use a named record defined at namespace scope in a shared contract header");
+        !IsNamedContractScope(declaration) || Clang().clang_CXXRecord_isAbstract(declaration)) {
+      Reject(declaration, "Use a named non-abstract record defined at namespace or public record scope in a shared contract header");
     }
     const auto cpp = "::" + name;
     if (std::ranges::find(value_codecs, cpp, &ValueCodec::cpp) != value_codecs.end()) return;
     if (!visiting_.insert(cpp).second) Reject(declaration, "Recursive records are unsupported");
-    ValueCodec record{cpp, {}, {}};
+    ValueCodec record{cpp, {}, std::nullopt, std::nullopt};
     for (const auto cursor : Children(declaration)) {
-      if (cursor.kind == CXCursor_CXXAccessSpecifier || Clang().clang_isAttribute(cursor.kind)) continue;
+      if (cursor.kind == CXCursor_CXXAccessSpecifier || Clang().clang_isAttribute(cursor.kind) ||
+          cursor.kind == CXCursor_VarDecl || cursor.kind == CXCursor_TypeAliasDecl ||
+          cursor.kind == CXCursor_TypedefDecl || cursor.kind == CXCursor_StructDecl ||
+          cursor.kind == CXCursor_ClassDecl || cursor.kind == CXCursor_EnumDecl ||
+          cursor.kind == CXCursor_FriendDecl || cursor.kind == CXCursor_FunctionTemplate) {
+        continue;
+      }
+      if ((cursor.kind == CXCursor_CXXMethod || cursor.kind == CXCursor_Destructor) &&
+          !Clang().clang_CXXMethod_isVirtual(cursor)) {
+        continue;
+      }
       if (cursor.kind != CXCursor_FieldDecl || Clang().clang_getCXXAccessSpecifier(cursor) != CX_CXXPublic ||
           Clang().clang_Cursor_isBitField(cursor) || Name(cursor).empty()) {
-        Reject(cursor, "Records may contain only named public fields");
+        Reject(cursor, "Aggregate records may contain only named public data fields and non-virtual helpers (no bases, virtuals, or user constructors)");
       }
       record.fields.push_back({Name(cursor), ReadType(Clang().clang_getCursorType(cursor), cursor, depth + 1)});
     }
@@ -496,7 +838,10 @@ void AppendArgument(std::string& arguments, const std::string& value) {
 std::string ArgumentName(std::size_t index) { return "arg" + std::to_string(index + 1); }
 
 std::string ParameterType(const Parameter& parameter) {
+  if (parameter.kind == ParameterKind::StopToken) return "std::stop_token";
   if (parameter.kind == ParameterKind::Receiver) return "std::shared_ptr<" + parameter.type.cpp + ">";
+  if (parameter.view == BorrowedView::StringView) return "std::string_view";
+  if (parameter.view == BorrowedView::ByteSpan) return "std::span<const std::byte>";
   if (parameter.reference) return "const " + parameter.type.cpp + "&";
   return parameter.type.cpp;
 }
@@ -513,22 +858,47 @@ std::string Signature(const Operation& operation) {
 
 std::string PassArgument(const Parameter& parameter, std::size_t index) {
   const auto argument = ArgumentName(index);
-  return parameter.reference ? argument : "std::move(" + argument + ")";
+  if (parameter.reference || parameter.view != BorrowedView::None || parameter.kind == ParameterKind::StopToken) {
+    return argument;
+  }
+  return "std::move(" + argument + ")";
 }
 
-std::string Arguments(const Operation& operation, bool native_binding = false) {
+std::string Arguments(const Operation& operation, bool native_binding = false,
+                      std::string_view stop_override = {}) {
   std::string arguments;
   for (std::size_t i = 0; i < operation.parameters.size(); ++i) {
     const auto& parameter = operation.parameters[i];
     const auto slot = std::to_string(i + 1);
     auto argument = PassArgument(parameter, i);
-    if (native_binding && parameter.kind == ParameterKind::Stream) {
+    if (parameter.kind == ParameterKind::StopToken && !stop_override.empty()) {
+      argument = std::string(stop_override);
+    } else if (native_binding && parameter.kind == ParameterKind::Stream) {
       const auto factory = parameter.type.cpp.ends_with("InputStream") ? "detail::LocalInput(" : "detail::LocalOutput(";
       const auto owner = operation.async ? "invocation->grants" : "grants";
       argument = std::string(factory) + owner + ", " + slot +
           (operation.async ? ", invocation->execution)" : ")");
     } else if (native_binding && parameter.kind == ParameterKind::Receiver) {
       argument = "detail::LocalReceiver<" + parameter.type.cpp + ">(invocation, " + slot + ")";
+    }
+    AppendArgument(arguments, argument);
+  }
+  return arguments;
+}
+
+std::string ScopeArguments(const Operation& operation) {
+  std::string arguments;
+  for (std::size_t i = 0; i < operation.parameters.size(); ++i) {
+    const auto& parameter = operation.parameters[i];
+    const auto slot = std::to_string(i + 1);
+    auto argument = PassArgument(parameter, i);
+    if (parameter.kind == ParameterKind::Stream) {
+      argument = parameter.type.cpp.ends_with("InputStream") ? "streams.AsyncInput(" + slot + ")"
+                                                             : "streams.AsyncOutput(" + slot + ")";
+    } else if (parameter.kind == ParameterKind::Receiver) {
+      argument = "slot" + slot + " ? std::shared_ptr<" + parameter.type.cpp + ">(std::make_shared<Contract<" +
+          parameter.type.cpp + ">::Callback>(detail::HostEndpoint(endpoint, slot" + slot + "))) : std::shared_ptr<" +
+          parameter.type.cpp + ">{}";
     }
     AppendArgument(arguments, argument);
   }
@@ -552,6 +922,8 @@ std::string CaptureArguments(const Operation& operation, bool worker) {
 void EmitOperationDocumentation(std::ostream& out, const Operation& operation, std::string_view action) {
   if (operation.ReturnsView()) {
     out << "  /// @brief Obtains the view published by " << operation.name << "().\n";
+  } else if (operation.ReturnsSubscription()) {
+    out << "  /// @brief Opens a headless subscription via " << operation.name << "() when the Task runs.\n";
   } else {
     out << "  /// @brief " << action << " " << operation.name << "()"
         << (operation.async ? " when the Task runs.\n" : " synchronously.\n");
@@ -567,22 +939,28 @@ void EmitOperationDocumentation(std::ostream& out, const Operation& operation, s
                                                             : "Value passed to the implementation.\n");
         break;
       case ParameterKind::Stream:
-        if (operation.ReturnsView()) {
-          out << (parameter.type.cpp.ends_with("InputStream") ? "Source available to the mounted view.\n"
-                                                             : "Destination to close when the view finishes writing.\n");
+        if (operation.ReturnsView() || operation.ReturnsSubscription()) {
+          out << (parameter.type.cpp.ends_with("InputStream") ? "Source available for the lifetime of the scope.\n"
+                                                             : "Destination to close when the scope finishes writing.\n");
         } else {
           out << (parameter.type.cpp.ends_with("InputStream") ? "Source granted for this invocation.\n"
                                                              : "Destination to close before returning.\n");
         }
         break;
       case ParameterKind::Receiver:
-        out << (operation.ReturnsView() ? "Optional host object available to the mounted view.\n"
-                                       : "Optional host object granted for this invocation.\n");
+        out << ((operation.ReturnsView() || operation.ReturnsSubscription())
+                    ? "Optional host object available for the lifetime of the scope.\n"
+                    : "Optional host object granted for this invocation.\n");
+        break;
+      case ParameterKind::StopToken:
+        out << "Cooperative cancellation token for this synchronous call.\n";
         break;
     }
   }
   if (operation.ReturnsView()) {
     out << "  /// @return View to mount while the extension handle is alive.\n";
+  } else if (operation.ReturnsSubscription()) {
+    out << "  /// @return Lazy Task yielding a revocable Subscription handle.\n";
   } else if (operation.async) {
     out << (operation.response.cpp == "void" ? "  /// @return Lazy Task that completes when the operation finishes.\n"
                                              : "  /// @return Lazy Task yielding the operation's result.\n");
@@ -591,34 +969,42 @@ void EmitOperationDocumentation(std::ostream& out, const Operation& operation, s
   }
 }
 
-void EmitGrants(std::ostream& out, const Operation& operation) {
-  out << "    auto grants = std::make_shared<detail::CallGrants>(" << operation.parameters.size() << ");\n";
+void EmitGrants(std::ostream& out, const Operation& operation, std::string_view indent = "    ",
+                std::size_t max_active = 1) {
+  out << indent << "auto grants = std::make_shared<detail::CallGrants>(" << operation.parameters.size();
+  if (max_active > 1) out << ", " << max_active;
+  out << ");\n";
   for (std::size_t i = 0; i < operation.parameters.size(); ++i) {
     const auto name = ArgumentName(i);
     const auto slot = i + 1;
     switch (operation.parameters[i].kind) {
       case ParameterKind::Value:
+      case ParameterKind::StopToken:
         break;
       case ParameterKind::Stream:
-        out << "    grants->Add(" << slot << ", std::move(" << name << "));\n";
+        out << indent << "grants->Add(" << slot << ", std::move(" << name << "));\n";
         break;
       case ParameterKind::Receiver:
-        out << "    const std::uint32_t slot" << slot << " = " << name << " ? " << slot << "u : 0u;\n"
-            << "    if (slot" << slot << ") detail::GrantReceiver(*grants, slot" << slot << ", std::move(" << name << "));\n";
+        out << indent << "const std::uint32_t slot" << slot << " = " << name << " ? " << slot << "u : 0u;\n"
+            << indent << "if (slot" << slot << ") detail::GrantReceiver(*grants, slot" << slot << ", std::move(" << name << "));\n";
         break;
     }
   }
 }
 
 void EmitWriteArguments(std::ostream& out, const Operation& operation, std::string_view type, std::string_view indent) {
-  out << indent << "detail::Writer writer;\n" << indent << "writer.Array(" << operation.parameters.size() << ");\n";
+  out << indent << "detail::Writer writer;\n" << indent << "writer.Array(" << operation.WireParameterCount() << ");\n";
   for (std::size_t i = 0; i < operation.parameters.size(); ++i) {
     const auto& parameter = operation.parameters[i];
     const auto slot = i + 1;
     switch (parameter.kind) {
-      case ParameterKind::Value:
-        out << indent << "detail::Codec<" << parameter.type.cpp << ", " << type << ">::Write(writer, " << ArgumentName(i) << ");\n";
+      case ParameterKind::Value: {
+        const auto codec_type = parameter.view == BorrowedView::StringView ? std::string("std::string_view")
+            : parameter.view == BorrowedView::ByteSpan ? std::string("std::span<const std::byte>")
+            : parameter.type.cpp;
+        out << indent << "detail::Codec<" << codec_type << ", " << type << ">::Write(writer, " << ArgumentName(i) << ");\n";
         break;
+      }
       case ParameterKind::Stream:
         out << indent << "detail::Codec<std::uint32_t>::Write(writer, " << slot << ");\n";
         break;
@@ -626,19 +1012,24 @@ void EmitWriteArguments(std::ostream& out, const Operation& operation, std::stri
         out << indent << "if (slot" << slot << ") detail::Codec<std::uint32_t>::Write(writer, slot" << slot << ");\n"
             << indent << "else writer.Byte(0xf6);\n";
         break;
+      case ParameterKind::StopToken:
+        break;
     }
   }
 }
 
-void EmitReadArguments(std::ostream& out, const Operation& operation, std::string_view type) {
+void EmitReadArguments(std::ostream& out, const Operation& operation, std::string_view type,
+                       bool emit_sync_stream_scope = true) {
+  const bool scoped = operation.ReturnsView() || operation.ReturnsSubscription();
   out << "        detail::Reader reader(payload);\n"
-      << "        reader.Record(" << operation.parameters.size() << ");\n";
+      << "        reader.Record(" << operation.WireParameterCount() << ");\n";
   if (operation.HasStreams()) {
-    out << "        const detail::WorkerStreams streams(" << (operation.ReturnsView() ? "endpoint" : "invocation") << ");\n";
+    out << "        const detail::WorkerStreams streams(" << (scoped ? "endpoint" : "invocation") << ");\n";
   }
   // Decode in declaration order before entering the C++ call, whose argument evaluation order can differ.
   for (std::size_t i = 0; i < operation.parameters.size(); ++i) {
     const auto& parameter = operation.parameters[i];
+    if (parameter.kind == ParameterKind::StopToken) continue;
     const auto read_slot = "detail::ReadSlot(reader, " + std::to_string(i + 1) + ")";
     out << "        auto " << ArgumentName(i) << " = ";
     switch (parameter.kind) {
@@ -652,14 +1043,16 @@ void EmitReadArguments(std::ostream& out, const Operation& operation, std::strin
       }
       case ParameterKind::Receiver:
         out << "reader.TakeNull() ? nullptr : std::make_shared<Contract<" << parameter.type.cpp
-            << ">::Callback>(detail::HostEndpoint(" << (operation.ReturnsView() ? "endpoint" : "invocation")
+            << ">::Callback>(detail::HostEndpoint(" << (scoped ? "endpoint" : "invocation")
             << ", " << read_slot << "))";
+        break;
+      case ParameterKind::StopToken:
         break;
     }
     out << ";\n";
   }
   out << "        reader.Finish();\n";
-  if (operation.HasStreams() && !operation.async && !operation.ReturnsView()) {
+  if (emit_sync_stream_scope && operation.HasStreams() && !operation.async && !operation.ReturnsView()) {
     out << "        const detail::SynchronousStreamScope scope(streams.Owner());\n";
   }
 }
@@ -698,21 +1091,32 @@ void EmitExtension(std::ostream& out, const Schema& schema, std::string_view typ
           << "  /// PayloadTooLarge if the encoded request or result exceeds a wire limit.\n";
     }
     if (operation.async) {
-      out << "  /// @note Cancellation of an active worker exchange retires its generation. In-process\n"
-          << "  /// cancellation requests cooperative stop. Invocation grants are revoked in either mode.\n";
+      out << "  /// @note Cancellation requests cooperative stop in both execution modes; an unresponsive worker\n"
+          << "  /// is retired after the grace period. Invocation grants are revoked immediately.\n";
     } else if (!operation.ReturnsView()) {
-      out << "  /// @throws Error With Busy if the plugin is handling another invocation, or CallbackUnavailable\n"
-          << "  /// if a synchronous worker call attempts to call a host service.\n"
+      out << "  /// @throws Error With Busy if the extension handle has another active invocation, or CallbackUnavailable\n"
+          << "  /// if a synchronous worker call on the host application thread attempts to call a host service.\n"
           << "  /// @note A synchronous worker call blocks until its reply or failure. The in-process time budget\n"
           << "  /// is checked at call boundaries.\n";
     }
     out << "  " << Signature(operation) << " {\n";
     if (operation.ReturnsView()) {
-      out << "    if (target_->Mode() == ExecutionMode::InProcess) {\n"
-          << "      auto view = detail::InvokeLocalSync<::huxerui::View>(*target_, [&](void* object) {\n"
-          << "        return static_cast<" << type << "*>(object)->" << operation.name << "("
-          << Arguments(operation) << ");\n      });\n"
-          << "      return detail::BindLocalExtensionView(target_, std::move(view));\n    }\n";
+      out << "    if (target_->Mode() == ExecutionMode::InProcess) {\n";
+      if (operation.HasGrants()) {
+        EmitGrants(out, operation, "      ");
+        out << "      auto scope_grants = std::make_shared<detail::CallbackScopeGrants>(std::move(grants));\n"
+            << "      auto endpoint = target_->CreateLocalViewScope(std::move(scope_grants));\n";
+        if (operation.HasStreams()) out << "      const detail::WorkerStreams streams(endpoint);\n";
+        out << "      auto view = detail::InvokeLocalSync<::huxerui::View>(*target_, [&](void* object) {\n"
+            << "        return static_cast<" << type << "*>(object)->" << operation.name << "("
+            << ScopeArguments(operation) << ");\n      });\n"
+            << "      return detail::BindLocalExtensionView(target_, std::move(view), std::move(endpoint));\n    }\n";
+      } else {
+        out << "      auto view = detail::InvokeLocalSync<::huxerui::View>(*target_, [&](void* object) {\n"
+            << "        return static_cast<" << type << "*>(object)->" << operation.name << "("
+            << Arguments(operation) << ");\n      });\n"
+            << "      return detail::BindLocalExtensionView(target_, std::move(view));\n    }\n";
+      }
       if (operation.HasGrants()) {
         out << "    std::vector<std::shared_ptr<void>> receivers;\n";
         for (std::size_t parameter = 0; parameter < operation.parameters.size(); ++parameter) {
@@ -728,6 +1132,24 @@ void EmitExtension(std::ostream& out, const Schema& schema, std::string_view typ
           << grants << (operation.HasGrants() ? ", std::move(receivers)" : "") << ");\n  }\n\n";
       continue;
     }
+    if (operation.ReturnsSubscription()) {
+      const auto& sub_value = operation.subscription_value->cpp;
+      if (operation.HasGrants()) EmitGrants(out, operation);
+      out << "    if (target_->Mode() == ExecutionMode::InProcess) {\n"
+          << "      return detail::OpenLocalSubscription<" << sub_value << ">(target_, ["
+          << CaptureArguments(operation, true) << "](void* object, [[maybe_unused]] std::shared_ptr<detail::ScopeEndpoint> endpoint) mutable {\n";
+      if (operation.HasStreams()) out << "        const detail::WorkerStreams streams(endpoint);\n";
+      out << "        return static_cast<" << type << "*>(object)->" << operation.name << "("
+          << ScopeArguments(operation) << ");\n"
+          << "      }, " << grants << (operation.concurrent ? ", true" : "") << ");\n"
+          << "    }\n"
+          << "    return detail::OpenRemoteSubscription<" << sub_value << ", " << type << ">(target_, " << i + 1 << ", ["
+          << CaptureArguments(operation, true) << "] {\n";
+      EmitWriteArguments(out, operation, type, "      ");
+      out << "      return std::move(writer).Finish();\n    }, " << grants
+          << (operation.concurrent ? ", true" : "") << ");\n  }\n\n";
+      continue;
+    }
     if (operation.HasGrants()) EmitGrants(out, operation);
     out << "    if (target_->Mode() == ExecutionMode::InProcess) {\n";
     const auto call = "static_cast<" + std::string(type) + "*>(object)->" + operation.name +
@@ -739,22 +1161,29 @@ void EmitExtension(std::ostream& out, const Schema& schema, std::string_view typ
       out << ") mutable {\n";
       if (result == "void") out << "        return " << call << ";\n";
       else out << "        return detail::StoreLocalResult<" << result << ">(" << call << ", result);\n";
-      out << "      }, " << grants << ");\n";
+      out << "      }, " << grants << (operation.concurrent ? ", true" : "") << ");\n";
     } else {
+      const bool background_sync = operation.concurrent || operation.HasStopToken();
       out << "      return detail::InvokeLocalSync<" << result << ">(*target_, [&](void* object) {\n"
           << "        return " << call << ";\n"
-          << "      }, " << (operation.HasGrants() ? "grants" : "nullptr") << ");\n";
+          << "      }, " << (operation.HasGrants() ? "grants" : "nullptr")
+          << ", " << (operation.concurrent ? "true" : "false")
+          << ", " << operation.StopTokenArgument()
+          << ", " << (background_sync ? "true" : "false") << ");\n";
     }
     out << "    }\n";
     if (operation.async) {
       out << "    return detail::InvokeWorker<" << result << ", " << type << ">(target_, " << i + 1 << ", ["
           << CaptureArguments(operation, true) << "] {\n";
       EmitWriteArguments(out, operation, type, "      ");
-      out << "      return std::move(writer).Finish();\n    }, " << grants << ");\n";
+      out << "      return std::move(writer).Finish();\n    }, " << grants
+          << (operation.concurrent ? ", true" : "") << ");\n";
     } else {
       EmitWriteArguments(out, operation, type, "    ");
       out << "    return detail::DecodeResult<" << result << ", " << type << ">(target_->CallWorkerSync(" << i + 1
-          << ", std::move(writer).Finish(), " << grants << "));\n";
+          << ", std::move(writer).Finish(), " << grants
+          << ", " << (operation.concurrent ? "true" : "false")
+          << ", " << operation.StopTokenArgument() << "));\n";
     }
     out << "  }\n\n";
   }
@@ -762,13 +1191,13 @@ void EmitExtension(std::ostream& out, const Schema& schema, std::string_view typ
 }
 
 void EmitCallback(std::ostream& out, const Schema& schema, std::string_view type) {
-  out << "/// @brief Typed callback object scoped to a plugin invocation or a mounted worker view.\n"
+  out << "/// @brief Typed callback object scoped to a plugin invocation, mounted view, or headless subscription.\n"
       << "///\n"
-      << "/// Await operations from the owning invocation or an awaited child Task. For a worker view, use its\n"
-      << "/// composition task scope. Grants expire when the invocation ends or the view closes.\n"
+      << "/// Await operations from the owning invocation, a mounted view's composition task scope, or a coroutine\n"
+      << "/// started with SubscriptionContext::Launch(). Grants expire when the invocation or scope closes.\n"
       << "class Contract<" << type << ">::Callback final : public " << type << " {\npublic:\n"
-      << "  /// @brief Binds a worker callback to its scope and parameter slot.\n"
-      << "  /// @param worker Host endpoint for the owning invocation or mounted view.\n"
+      << "  /// @brief Binds a callback proxy to its worker invocation or retained scope endpoint.\n"
+      << "  /// @param worker Host endpoint for the owning invocation, mounted view, or headless subscription.\n"
       << "  explicit Callback(detail::HostEndpoint worker) : worker_(worker) {}\n\n"
       << "  /// @brief Binds an in-process callback to its invocation and parameter slot.\n"
       << "  /// @param local Weak reference to the invocation that owns the host object.\n"
@@ -791,6 +1220,48 @@ void EmitValueCodec(std::ostream& out, const ValueCodec& codec, std::string_view
   out << "template<>\nstruct Codec<" << codec.cpp << ", " << type << ">";
   if (codec.representation) {
     out << " : MappedCodec<" << codec.cpp << ", " << type << ", " << codec.representation->cpp << "> {};\n\n";
+    return;
+  }
+  if (codec.enumeration) {
+    const auto& enumeration = *codec.enumeration;
+    out << " {\n"
+        << "  static bool IsValid(" << enumeration.underlying_cpp << " raw) noexcept {\n"
+        << "    switch (raw) {\n";
+    if (enumeration.is_unsigned) {
+      std::set<std::uint64_t> seen;
+      for (const auto& item : enumeration.values) {
+        if (seen.insert(item.unsigned_value).second) {
+          out << "      case static_cast<" << enumeration.underlying_cpp << ">(" << item.unsigned_value << "ULL):\n";
+        }
+      }
+    } else {
+      std::set<std::int64_t> seen;
+      for (const auto& item : enumeration.values) {
+        if (seen.insert(item.signed_value).second) {
+          if (item.signed_value == (std::numeric_limits<std::int64_t>::min)()) {
+            out << "      case static_cast<" << enumeration.underlying_cpp
+                << ">((std::numeric_limits<std::int64_t>::min)()):\n";
+          } else {
+            out << "      case static_cast<" << enumeration.underlying_cpp << ">(" << item.signed_value << "LL):\n";
+          }
+        }
+      }
+    }
+    out << "        return true;\n"
+        << "      default:\n"
+        << "        return false;\n"
+        << "    }\n"
+        << "  }\n\n"
+        << "  static void Write(Writer& writer, " << codec.cpp << " value) {\n"
+        << "    const auto raw = static_cast<" << enumeration.underlying_cpp << ">(value);\n"
+        << "    if (!IsValid(raw)) throw Error(ErrorCode::InvalidArgument, \"Enum value is not declared in the contract\");\n"
+        << "    Codec<" << enumeration.underlying_cpp << ", " << type << ">::Write(writer, raw);\n"
+        << "  }\n\n"
+        << "  static " << codec.cpp << " Read(Reader& reader) {\n"
+        << "    const auto raw = Codec<" << enumeration.underlying_cpp << ", " << type << ">::Read(reader);\n"
+        << "    if (!IsValid(raw)) throw Error(ErrorCode::Protocol, \"Received undeclared enum value for the contract\");\n"
+        << "    return static_cast<" << codec.cpp << ">(raw);\n"
+        << "  }\n};\n\n";
     return;
   }
   out << " {\n"
@@ -825,25 +1296,29 @@ void EmitBinding(std::ostream& out, const Schema& schema, std::string_view id, s
       << "  /// Generated implementation used by ExtensionHandle.\n"
       << "  class Extension;\n";
   const auto host_service = std::ranges::none_of(schema.operations, [](const auto& operation) {
-    return operation.HasGrants() || operation.ReturnsView();
+    return operation.HasReceivers() || operation.ReturnsView() || operation.ReturnsSubscription() ||
+           operation.HasStopToken() || operation.concurrent || (!operation.async && operation.HasStreams());
   });
-  const auto receiver_contract = host_service && std::ranges::all_of(schema.operations, &Operation::async);
+  const auto receiver_contract = std::ranges::none_of(schema.operations, [](const auto& operation) {
+    return !operation.async || operation.HasGrants() || operation.HasStopToken() ||
+           operation.ReturnsView() || operation.ReturnsSubscription();
+  });
   if (host_service) {
     out << "  /// This interface can be registered as a host service.\n"
         << "  static constexpr bool HostService = true;\n";
   }
   if (receiver_contract) {
-    out << "  /// Generated implementation of a host object granted to an invocation or a mounted worker view.\n"
+    out << "  /// Generated implementation of a host object granted to an invocation, mounted view, or subscription.\n"
         << "  class Callback;\n";
   }
   out << "\n"
-      << "  /// @brief Invokes the selected operation or attaches its worker view factory.\n"
-      << "  /// @param implementation Instance that implements the interface. Keep it alive while the operation\n"
-      << "  /// or its mounted worker view is active.\n"
+      << "  /// @brief Invokes the selected operation, attaches a worker view factory, or opens a subscription.\n"
+      << "  /// @param implementation Instance that implements the interface. Keep it alive while the operation,\n"
+      << "  /// mounted view, or subscription is active.\n"
       << "  /// @param operation Operation number from the published contract.\n"
       << "  /// @param payload Encoded arguments or view bootstrap data owned by the Task.\n"
       << "  /// @param invocation Worker call identity used to bind the caller's callback and stream grants.\n"
-      << "  /// @return Lazy Task yielding the encoded result. Void operations and view setup return an empty buffer.\n"
+      << "  /// @return Lazy Task yielding the encoded result or handshake value. Void operations and views return empty.\n"
       << "  /// @throws Error With Protocol for an unknown operation or invalid payload, or PayloadTooLarge\n"
       << "  /// if a wire limit is exceeded. Failures from the implementation also propagate.\n"
       << "  static Task<Bytes> Dispatch(" << type << "& implementation, std::uint32_t operation, Bytes payload,\n"
@@ -853,17 +1328,12 @@ void EmitBinding(std::ostream& out, const Schema& schema, std::string_view id, s
     const auto& operation = schema.operations[i];
     out << "      case " << i + 1 << ": {\n";
     if (operation.ReturnsView()) {
-      out << "        detail::Reader registration(payload);\n"
-          << "        registration.Record(2);\n"
-          << "        const auto callback_scope = detail::Codec<std::uint32_t>::Read(registration);\n"
-          << "        const auto connection_data = registration.Blob();\n"
-          << "        registration.Finish();\n"
-          << "        detail::Reader connection(connection_data);\n"
+      out << "        detail::Reader connection(payload);\n"
           << "        connection.Record(2);\n"
           << "        auto address = connection.Text();\n"
           << "        auto arguments = connection.Blob();\n"
           << "        connection.Finish();\n"
-          << "        co_await detail::AttachRemoteExtensionView(invocation, callback_scope, std::move(address),\n"
+          << "        co_await detail::AttachRemoteExtensionView(invocation, std::move(address),\n"
           << "            [&implementation, payload = std::move(arguments)]([[maybe_unused]] auto endpoint) {\n";
       EmitReadArguments(out, operation, type);
       out << "        return implementation." << operation.name << "(" << Arguments(operation) << ");\n"
@@ -871,8 +1341,42 @@ void EmitBinding(std::ostream& out, const Schema& schema, std::string_view id, s
           << "        co_return Bytes{};\n      }\n";
       continue;
     }
-    EmitReadArguments(out, operation, type);
+    if (operation.ReturnsSubscription()) {
+      const auto& sub_value = operation.subscription_value->cpp;
+      out << "        co_return co_await detail::DispatchWorkerSubscription<" << sub_value << ", " << type
+          << ">(invocation,\n"
+          << "            [&implementation, payload = std::move(payload)]([[maybe_unused]] std::shared_ptr<detail::ScopeEndpoint> endpoint) mutable {\n";
+      EmitReadArguments(out, operation, type);
+      out << "        return implementation." << operation.name << "(" << Arguments(operation) << ");\n"
+          << "            });\n      }\n";
+      continue;
+    }
     const bool returns_value = operation.response.cpp != "void";
+    if (!operation.async && (operation.concurrent || operation.HasStopToken())) {
+      EmitReadArguments(out, operation, type, false);
+      std::string captures = "&implementation, invocation";
+      if (operation.HasStreams()) captures += ", streams";
+      for (std::size_t p = 0; p < operation.parameters.size(); ++p) {
+        if (operation.parameters[p].kind == ParameterKind::StopToken) continue;
+        const auto name = ArgumentName(p);
+        captures += ", " + name + " = std::move(" + name + ")";
+      }
+      out << "        co_return co_await detail::RunPluginWorker([" << captures << "](std::stop_token stop) mutable -> Bytes {\n"
+          << "          const detail::SynchronousInvocationScope sync_scope(invocation, stop);\n";
+      if (operation.HasStreams()) out << "          const detail::SynchronousStreamScope scope(streams.Owner());\n";
+      out << "          ";
+      if (returns_value) out << "auto result = ";
+      out << "implementation." << operation.name << "(" << Arguments(operation, false, "stop") << ");\n"
+          << "          return ";
+      if (returns_value) out << "detail::Encode<" << type << ">(result)";
+      else out << "Bytes{}";
+      out << ";\n        });\n      }\n";
+      continue;
+    }
+    EmitReadArguments(out, operation, type);
+    if (!operation.async) {
+      out << "        const detail::SynchronousInvocationScope sync_scope(invocation);\n";
+    }
     out << "        ";
     if (returns_value) out << "auto result = ";
     if (operation.async) out << "co_await ";
@@ -891,8 +1395,9 @@ void EmitBinding(std::ostream& out, const Schema& schema, std::string_view id, s
   if (host_service) {
     out << "/// @brief Calls a granted host service through its published C++ interface.\n"
         << "///\n"
-        << "/// Task methods resolve the current plugin invocation or mounted view and check the package's service grant.\n"
-        << "/// Synchronous methods require a synchronous in-process call.\n"
+        << "/// Task methods resolve the current plugin invocation, mounted view, or headless subscription and check\n"
+        << "/// the package's service grant. Synchronous methods require a synchronous invocation (in-process, or\n"
+        << "/// from a background thread in worker mode).\n"
         << "/// @see GetService(), PluginManager::ProvideService()\n"
         << "template<>\nclass ServiceHandle<" << type << "> final : public " << type << " {\npublic:\n"
         << "  /// @brief Exposes the service methods for ordinary member access.\n"
@@ -903,19 +1408,68 @@ void EmitBinding(std::ostream& out, const Schema& schema, std::string_view id, s
       const auto& result = operation.response.cpp;
       EmitOperationDocumentation(out, operation, "Calls the host service's");
       if (operation.async) {
-        out << "  /// @throws Error With ServiceUnavailable outside a managed invocation or mounted view.\n";
+        out << "  /// @throws Error With ServiceUnavailable outside a managed invocation, mounted view, or subscription.\n";
       } else {
-        out << "  /// @throws Error With ServiceUnavailable outside an invocation, or CallbackUnavailable if called\n"
-            << "  /// from a managed plugin Task.\n";
+        out << "  /// @throws Error With ServiceUnavailable outside a synchronous invocation, or CallbackUnavailable if called\n"
+            << "  /// from a managed plugin Task or from a worker synchronous call on the host application thread.\n";
       }
       out << "  /// @throws Error With ServiceDenied without a grant, or ContractMismatch for a different contract.\n";
       out << "  " << Signature(operation) << " {\n";
-      if (operation.async) {
+      if (operation.async && operation.HasStreams()) {
+        // Pack value arguments into one shared tuple so the remote-encode and local-dispatch lambdas do not double-move.
+        EmitGrants(out, operation, "    ", operation.parameters.size());
+        std::string tuple_types;
+        std::string tuple_values;
+        std::vector<std::size_t> value_indices(operation.parameters.size(), 0);
+        std::size_t value_count = 0;
+        for (std::size_t p = 0; p < operation.parameters.size(); ++p) {
+          if (operation.parameters[p].kind == ParameterKind::Value) {
+            value_indices[p] = value_count++;
+            AppendArgument(tuple_types, operation.parameters[p].type.cpp);
+            AppendArgument(tuple_values, "std::move(" + ArgumentName(p) + ")");
+          }
+        }
+        const std::string capture = value_count ? "args" : "";
+        if (value_count) {
+          out << "    auto args = std::make_shared<std::tuple<" << tuple_types << ">>(" << tuple_values << ");\n";
+        }
+        out << "    return detail::InvokeServiceWithStreams<" << result << ", " << type << ">(" << i + 1 << ", ["
+            << capture << "] {\n"
+            << "      detail::Writer writer;\n"
+            << "      writer.Array(" << operation.parameters.size() << ");\n";
+        for (std::size_t p = 0; p < operation.parameters.size(); ++p) {
+          const auto& parameter = operation.parameters[p];
+          if (parameter.kind == ParameterKind::Value) {
+            out << "      detail::Codec<" << parameter.type.cpp << ", " << type << ">::Write(writer, std::get<"
+                << value_indices[p] << ">(*args));\n";
+          } else {
+            out << "      detail::Codec<std::uint32_t>::Write(writer, " << p + 1 << ");\n";
+          }
+        }
+        out << "      return std::move(writer).Finish();\n"
+            << "    }, [" << capture << "](" << type << "& target, const std::shared_ptr<detail::CallGrants>& stream_grants,\n"
+            << "        const detail::TaskExecution& execution) {\n"
+            << "      return target." << operation.name << "(";
+        for (std::size_t p = 0; p < operation.parameters.size(); ++p) {
+          if (p != 0) out << ", ";
+          const auto& parameter = operation.parameters[p];
+          if (parameter.kind == ParameterKind::Value) {
+            out << "std::move(std::get<" << value_indices[p] << ">(*args))";
+          } else {
+            out << (parameter.type.cpp.ends_with("InputStream") ? "detail::LocalServiceInput(" : "detail::LocalServiceOutput(")
+                << "stream_grants, " << p + 1 << ", execution)";
+          }
+        }
+        out << ");\n    }, std::move(grants));\n";
+      } else if (operation.async) {
         out << "    return detail::InvokeService<" << result << ", " << type << ">(" << i + 1;
         EmitAsyncCallback(out, operation, type);
       } else {
-        out << "    return detail::InvokeServiceSync<" << result << ", " << type << ">([&](" << type
-            << "& target) { return target." << operation.name << "(" << Arguments(operation) << "); });\n";
+        out << "    return detail::InvokeServiceSync<" << result << ", " << type << ">(" << i + 1 << ", [&] {\n";
+        EmitWriteArguments(out, operation, type, "      ");
+        out << "      return std::move(writer).Finish();\n"
+            << "    }, [&](" << type << "& target) { return target." << operation.name << "(" << Arguments(operation)
+            << "); });\n";
       }
       out << "  }\n\n";
     }
@@ -1042,10 +1596,12 @@ void GenerateHeader(CXIndex index, const fs::path& header, const fs::path& relat
   std::set<std::string> receivers;
   std::ostringstream body;
   bool has_views = false;
+  bool has_subscriptions = false;
   auto contracts = Json::array();
   for (const auto interface : interfaces.definitions) {
     const Schema schema(interface, definitions);
     has_views = has_views || std::ranges::any_of(schema.operations, &Operation::ReturnsView);
+    has_subscriptions = has_subscriptions || std::ranges::any_of(schema.operations, &Operation::ReturnsSubscription);
     const auto [id, version] = ContractIdentity(interface, schema.interface_name);
     auto manifest = schema.Describe(id, version);
     // Hash the wire schema before adding its publication metadata.
@@ -1076,6 +1632,7 @@ void GenerateHeader(CXIndex index, const fs::path& header, const fs::path& relat
            << "///\n/// Include this header in plugin code that implements or calls the published interfaces.\n\n"
            << "#include \"" << PathText(relative.filename()) << "\"\n#include <huxerui/pluginkit/detail/extension.h>\n";
   if (has_views) bindings << "#include <huxerui/pluginkit/detail/remote_view.h>\n";
+  if (has_subscriptions) bindings << "#include <huxerui/pluginkit/detail/subscription.h>\n";
   for (const auto& receiver : receivers) bindings << "#include \"" << receiver << "\"\n";
   bindings << body.view();
 

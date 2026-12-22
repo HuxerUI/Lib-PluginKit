@@ -25,7 +25,6 @@ struct ExtensionBundle {
 struct ExtensionSession {
   std::uint64_t id;
   Handle command;
-  Handle callbacks;
   std::map<std::uint64_t, Handle> views;
 };
 
@@ -52,6 +51,7 @@ bool UsesSettingsResources(const std::vector<SettingDefinition>& schema) {
 IOSRelease ReadBundledRelease(const fs::path& bundle, const fs::path& executable, const hpk_plugin_v1& binding) {
   if (binding.struct_size != sizeof(hpk_plugin_v1) || binding.abi_version != HPK_ABI_VERSION ||
       binding.activation_context_size != sizeof(hpk_plugin_context_v1) || !binding.activate || !binding.deactivate ||
+      !binding.cancel_invocation || !binding.release_invocation ||
       !binding.extensions || !binding.extension_count || binding.extension_count > HPK_MAX_EXTENSIONS ||
       !(binding.execution_modes & HPK_WORKER_PROCESS)) {
     throw Error(ErrorCode::ContractMismatch, "The App Extension has an invalid PluginKit factory table");
@@ -104,22 +104,18 @@ IOSRelease ReadBundledRelease(const fs::path& bundle, const fs::path& executable
   return release;
 }
 
-Task<void> StartExtensionTransport(WindowlessRuntime& runtime, worker_server::Server& server,
-                                   std::thread& transport, int descriptor) {
+Task<void> StartExtensionSession(WindowlessRuntime& runtime, const ExtensionBundle& bundle,
+                                 std::unique_ptr<worker_server::Session>& server, std::thread& waiter,
+                                 int descriptor) {
   const auto tasks = UseApplicationTaskScope();
-  transport = std::thread([&runtime, &server, descriptor, tasks] {
-    try {
-      const SocketStream stream(descriptor);
-      auto read = [&](std::span<std::byte> bytes) { stream.Read(bytes); };
-      auto write = [&](std::span<const std::byte> bytes) { stream.Write(bytes); };
-      worker_server::Exchange(read, write, tasks, server);
-    } catch (...) {
-      // The operating system owns this process. Retire only this session when its host disconnects.
-    }
-    tasks.Post([&runtime, &server] {
-      try { server.Retire(); } catch (...) {}
-      runtime.RequestShutdown();
-    });
+  server = std::make_unique<worker_server::Session>(
+      *bundle.binding, bundle.directory, bundle.data, tasks,
+      [descriptor](std::span<std::byte> bytes) { SocketStream(descriptor).Read(bytes); },
+      [descriptor](std::span<const std::byte> bytes) { SocketStream(descriptor).Write(bytes); },
+      [descriptor](std::thread::native_handle_type, bool) { ::shutdown(descriptor, SHUT_RDWR); });
+  waiter = std::thread([&runtime, &server, tasks] {
+    server->Wait();
+    tasks.Post([&runtime] { runtime.RequestShutdown(); });
   });
   co_return;
 }
@@ -128,23 +124,17 @@ void ServeExtension(std::shared_ptr<const ExtensionBundle> bundle, std::shared_p
   try {
     const SocketStream startup(session->command.get(), std::chrono::steady_clock::now() + DefaultTimeout);
     WriteIOSRelease(bundle->release, startup);
-    const auto callback = session->callbacks.get();
-    worker_server::ViewCallbackChannel view_callbacks([callback](const Frame& frame) {
-      const SocketStream stream(callback);
-      WriteFrame([&](std::span<const std::byte> bytes) { stream.Write(bytes); }, frame);
-      return ReadFrame([&](std::span<std::byte> bytes) { stream.Read(bytes); });
-    }, [callback](auto) { ::shutdown(callback, SHUT_RDWR); });
-    worker_server::Server server(*bundle->binding, bundle->directory, bundle->data, view_callbacks);
     const Application application(WindowlessRoot, {.show_debug_overlay = false});
-    std::thread transport;
+    std::unique_ptr<worker_server::Session> server;
+    std::thread waiter;
     WindowlessRuntime runtime;
     try {
-      runtime.Run(application, StartExtensionTransport(runtime, server, transport, session->command.get()));
+      runtime.Run(application, StartExtensionSession(runtime, *bundle, server, waiter, session->command.get()));
     } catch (...) {
       ::shutdown(session->command.get(), SHUT_RDWR);
-      ::shutdown(session->callbacks.get(), SHUT_RDWR);
     }
-    if (transport.joinable()) transport.join();
+    if (waiter.joinable()) waiter.join();
+    server.reset();
   } catch (...) {
   }
   auto& bridge = Provider();
@@ -195,9 +185,8 @@ extern "C" int hpk_ios_configure_extension_v1(const char* directory, const char*
 }
 
 extern "C" int hpk_ios_extension_request_v1(std::uint32_t operation, std::uint64_t id, std::uint64_t view,
-                                             int stream, int callbacks) try {
+                                             int stream) try {
   Handle input(stream);
-  Handle callback(callbacks);
   auto& bridge = Provider();
   std::unique_lock lock(bridge.mutex);
   if (!bridge.bundle || !id) return static_cast<int>(ErrorCode::InvalidArgument);
@@ -209,12 +198,12 @@ extern "C" int hpk_ios_extension_request_v1(std::uint32_t operation, std::uint64
     }).detach();
     return 0;
   }
-  if (operation == HPK_IOS_OPEN && input && callback) {
+  if (operation == HPK_IOS_OPEN && input) {
     // Shutdown acknowledges the command before the windowless runtime has finished retiring.
     if (!bridge.session_closed.wait_for(lock, std::chrono::milliseconds(250), [&] { return !bridge.session; })) {
       return static_cast<int>(ErrorCode::Busy);
     }
-    auto session = std::make_shared<ExtensionSession>(ExtensionSession{id, std::move(input), std::move(callback), {}});
+    auto session = std::make_shared<ExtensionSession>(ExtensionSession{id, std::move(input), {}});
     bridge.session = session;
     try {
       std::thread(ServeExtension, bridge.bundle, std::move(session)).detach();
@@ -237,7 +226,6 @@ extern "C" int hpk_ios_extension_request_v1(std::uint32_t operation, std::uint64
   } else if (operation == HPK_IOS_CLOSE) {
     session.views.clear();
     ::shutdown(session.command.get(), SHUT_RDWR);
-    ::shutdown(session.callbacks.get(), SHUT_RDWR);
   } else {
     return static_cast<int>(ErrorCode::InvalidArgument);
   }

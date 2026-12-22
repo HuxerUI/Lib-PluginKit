@@ -9,16 +9,20 @@
 
 #include <huxerui/pluginkit/detail/extension.h>
 #include <huxerui/pluginkit/detail/platform.h>
+#include <huxerui/pluginkit/detail/subscription.h>
 
 #include <huxerui/file.h>
 #include <huxerui/resource.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <thread>
 
 namespace huxerui::pluginkit {
 
@@ -563,8 +567,9 @@ private:
 ///
 /// Each profile has a single owning manager. Coordinate its destruction with callers.
 /// Use the owning HuxerUI application thread for extension handles and manager operations. Catalog queries remain
-/// available during host service and receiver callbacks. Managed calls on one plugin are serialized. A
-/// synchronous call can report Busy while the plugin is handling another call.
+/// available during host service and receiver callbacks. Calls across distinct handles run concurrently; calls on
+/// the same handle are serialized unless marked with HPK_CONCURRENT. A synchronous call reports Busy while the
+/// handle has another active call.
 /// Workers run under the host's user account and provide process fault isolation for trusted plugins.
 ///
 /// The CSV example assumes the point is registered and its package is approved and installed.
@@ -640,7 +645,7 @@ public:
   void ProvideService(std::shared_ptr<Interface> implementation) {
     if constexpr (requires { typename Contract<Interface>::Extension; }) {
       static_assert(requires { Contract<Interface>::HostService; },
-                    "A remote host service cannot take a receiver parameter");
+                    "A remote host service cannot use receivers, views, subscriptions, HPK_CONCURRENT, std::stop_token, or sync streams");
     }
     auto dispatch = detail::BindCallback(implementation);
     Provide(Contract<Interface>::Info, std::move(implementation), std::move(dispatch));
@@ -873,7 +878,23 @@ public:
     return handles;
   }
 
+  /// @brief Synchronously awaits a HuxerUI Task from a non-application background thread.
+  ///
+  /// Posts and launches the Task on this manager's owning HuxerUI application task scope and blocks the calling
+  /// background thread until completion, error, or cooperative cancellation via stop. Never call this from the
+  /// HuxerUI application thread.
+  /// @tparam T Result type of the Task (may be void).
+  /// @param task Lazy HuxerUI Task to run on the application thread.
+  /// @param stop Optional stop token to cooperatively cancel the launched Task.
+  /// @return Value yielded by the Task.
+  /// @throws Error With ReentrantCall if called on the HuxerUI application thread, Cancelled if cancelled,
+  /// or Closed if the application task scope closes before completion.
+  template<class T>
+  T SyncWait(Task<T> task, std::stop_token stop = {}) const;
+
 private:
+  TaskScope CallbackTaskScope() const;
+  std::thread::id ApplicationThread() const noexcept;
   void Register(std::string_view point, ContractInfo contract, bool remote);
   void Provide(ContractInfo contract, std::shared_ptr<void> implementation, detail::ServiceDispatch dispatch);
   std::vector<ExtensionInfo> List(std::string_view point, ContractInfo contract,
@@ -886,5 +907,164 @@ private:
   // A pending task can retain the implementation until its transport work finishes.
   std::shared_ptr<Impl> impl_;
 };
+
+namespace detail {
+
+inline bool IsOnHuxerUiApplicationThread() noexcept {
+  try {
+    (void)UseApplicationTaskScope();
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+template<class T>
+T SyncWaitImpl(TaskScope scope, Task<T> task, std::stop_token stop,
+               std::optional<std::thread::id> known_app_thread = std::nullopt) {
+  const bool on_app_thread = known_app_thread
+      ? (std::this_thread::get_id() == *known_app_thread)
+      : IsOnHuxerUiApplicationThread();
+  if (on_app_thread) {
+    throw Error(ErrorCode::ReentrantCall, "SyncWait cannot be called on the HuxerUI application thread");
+  }
+  if (stop.stop_requested()) throw Error(ErrorCode::Cancelled, "The operation was cancelled");
+  struct State {
+    std::mutex mutex;
+    std::condition_variable ready;
+    TaskHandle handle;
+    bool launched = false;
+    bool cancel_requested = false;
+    bool done = false;
+    std::exception_ptr error;
+    std::conditional_t<std::is_void_v<T>, bool, std::optional<T>> value{};
+
+    void FailIfPending(ErrorCode code, const char* message) noexcept {
+      std::lock_guard lock(mutex);
+      if (!done) {
+        error = std::make_exception_ptr(Error(code, message));
+        done = true;
+        ready.notify_one();
+      }
+    }
+  };
+  auto state = std::make_shared<State>();
+  struct DropGuard {
+    DropGuard(std::shared_ptr<State> s, std::stop_token t) : state(std::move(s)), stop(std::move(t)) {}
+    DropGuard(const DropGuard&) = delete;
+    DropGuard& operator=(const DropGuard&) = delete;
+    std::shared_ptr<State> state;
+    std::stop_token stop;
+    ~DropGuard() {
+      if (state) {
+        const bool cancelled = stop.stop_requested();
+        state->FailIfPending(cancelled ? ErrorCode::Cancelled : ErrorCode::Closed,
+                             cancelled ? "The operation was cancelled" : "The task scope closed");
+      }
+    }
+  };
+  auto post_guard = std::make_shared<DropGuard>(state, stop);
+  auto task_box = std::make_shared<Task<T>>(std::move(task));
+  std::stop_callback cancel_watch(stop, [scope, state] {
+    bool launched = false;
+    TaskHandle handle;
+    {
+      std::lock_guard lock(state->mutex);
+      state->cancel_requested = true;
+      launched = state->launched;
+      if (launched) handle = state->handle;
+    }
+    if (launched) {
+      try {
+        scope.Post([handle] { handle.Cancel(); });
+      } catch (...) {
+      }
+    }
+  });
+  try {
+    scope.Post([scope, post_guard = std::move(post_guard), task_box = std::move(task_box)]() mutable {
+      auto state = std::exchange(post_guard->state, {});
+      auto stop = post_guard->stop;
+      {
+        std::lock_guard lock(state->mutex);
+        if (state->cancel_requested || stop.stop_requested()) {
+          state->error = std::make_exception_ptr(Error(ErrorCode::Cancelled, "The operation was cancelled"));
+          state->done = true;
+          state->ready.notify_one();
+          return;
+        }
+      }
+      auto coro_guard = std::make_shared<DropGuard>(state, stop);
+      try {
+        auto handle = scope.Launch([coro_guard = std::move(coro_guard),
+                                    task = std::move(*task_box)]() mutable -> Task<void> {
+          auto state = coro_guard->state;
+          try {
+            if constexpr (std::is_void_v<T>) {
+              co_await std::move(task);
+            } else {
+              auto result = co_await std::move(task);
+              std::lock_guard lock(state->mutex);
+              state->value.emplace(std::move(result));
+            }
+          } catch (...) {
+            std::lock_guard lock(state->mutex);
+            state->error = std::current_exception();
+          }
+          {
+            std::lock_guard lock(state->mutex);
+            state->done = true;
+          }
+          coro_guard->state.reset();
+          state->ready.notify_one();
+        });
+        bool cancel_now = false;
+        {
+          std::lock_guard lock(state->mutex);
+          state->handle = handle;
+          state->launched = true;
+          cancel_now = state->cancel_requested || stop.stop_requested();
+        }
+        if (cancel_now) handle.Cancel();
+      } catch (...) {
+        std::lock_guard lock(state->mutex);
+        if (!state->done) {
+          state->error = std::current_exception();
+          state->done = true;
+          state->ready.notify_one();
+        }
+      }
+    });
+  } catch (...) {
+    throw Error(ErrorCode::Closed, "The task scope is closed");
+  }
+  std::unique_lock lock(state->mutex);
+  state->ready.wait(lock, [&] { return state->done; });
+  if (state->error) std::rethrow_exception(state->error);
+  if constexpr (!std::is_void_v<T>) return std::move(*state->value);
+}
+
+} // namespace detail
+
+/// @brief Synchronously awaits a HuxerUI Task from a non-application background thread.
+///
+/// Launches the Task on the supplied application TaskScope and blocks the calling background thread until completion,
+/// error, or cooperative cancellation via stop. Never call this from the HuxerUI application thread.
+/// @tparam T Result type of the Task (may be void).
+/// @param scope Live HuxerUI application TaskScope.
+/// @param task Lazy HuxerUI Task to run.
+/// @param stop Optional stop token to cooperatively cancel the launched Task.
+/// @return Value yielded by the Task.
+/// @throws Error With ReentrantCall if called on the HuxerUI application thread, Cancelled if cancelled,
+/// or Closed if the task scope closes before completion.
+template<class T>
+T SyncWait(TaskScope scope, Task<T> task, std::stop_token stop = {}) {
+  return detail::SyncWaitImpl<T>(std::move(scope), std::move(task), std::move(stop));
+}
+
+template<class T>
+T PluginManager::SyncWait(Task<T> task, std::stop_token stop) const {
+  return detail::SyncWaitImpl<T>(CallbackTaskScope(), std::move(task), std::move(stop), ApplicationThread());
+}
 
 } // namespace huxerui::pluginkit

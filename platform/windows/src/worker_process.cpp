@@ -1,7 +1,6 @@
 #include "worker_process.h"
-#include "stream_io.h"
 
-#include <future>
+#include <array>
 #include <thread>
 
 namespace huxerui::pluginkit::detail {
@@ -61,9 +60,7 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
       run_(std::move(run)) {
   auto request = CreateWorkerPipe(true);
   auto response = CreateWorkerPipe(false);
-  auto view_callback_request = CreateWorkerPipe(false);
-  auto view_callback_reply = CreateWorkerPipe(true);
-  std::array handles{request.read.get(), response.write.get(), view_callback_reply.read.get(), view_callback_request.write.get()};
+  std::array handles{request.read.get(), response.write.get()};
   HandleList inherit(handles);
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
@@ -79,9 +76,7 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
 
   std::wstring command = L"\"" + executable.native() + L"\" " +
       std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[0])) + L" " +
-      std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[1])) + L" " +
-      std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[2])) + L" " +
-      std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[3])) + L" \"" + module.native() + L"\"";
+      std::to_wstring(reinterpret_cast<std::uintptr_t>(handles[1])) + L" \"" + module.native() + L"\"";
   PROCESS_INFORMATION created{};
   const auto working_directory = executable.parent_path();
   // Attach the suspended worker to the kill-on-close job before it can load the plugin.
@@ -105,9 +100,8 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
   process_ = std::move(process);
   to_worker_ = std::move(request.write);
   from_worker_ = std::move(response.read);
-  view_callback_output_ = std::move(view_callback_reply.write);
-  view_callback_input_ = std::move(view_callback_request.read);
-  // A worker can exit while the host is servicing a callback and has no pipe read pending.
+  StartMux();
+  // A worker can exit while the host is servicing a callback.
   exit_watch_ = std::jthread([this] {
     if (WaitForSingleObject(process_.get(), INFINITE) == WAIT_OBJECT_0) ObserveProcessExit();
   });
@@ -115,7 +109,7 @@ Worker::Worker(const std::filesystem::path& executable, const std::filesystem::p
 
 Worker::~Worker() {
   Stop();
-  if (view_callback_reader_.joinable()) view_callback_reader_.join();
+  if (transport_) transport_->Join();
   if (exit_watch_.joinable()) exit_watch_.join();
 }
 
@@ -125,14 +119,22 @@ std::optional<std::uint32_t> Worker::Pid() const noexcept {
 }
 
 void Worker::Stop() noexcept {
-  std::lock_guard lock(stop_);
   {
-    std::lock_guard queue_lock(requests_);
-    if (!active_.exchange(false)) return;
+    std::lock_guard lock(stop_);
+    {
+      std::lock_guard queue_lock(state_mutex_);
+      if (!active_.exchange(false)) return;
+    }
+    job_.reset();
   }
-  request_ready_.notify_all();
+  slots_ready_.notify_all();
   generation_stop_.request_stop();
-  job_.reset();
+  callback_stop_.request_stop();
+  if (transport_) transport_->Close();
+  const Error closed(shutting_down_ ? ErrorCode::Closed : ErrorCode::WorkerExited,
+                     shutting_down_ ? "The plugin generation is closed" : "The plugin worker exited");
+  RevokeScopes(closed);
+  FailAllRequests(closed);
 }
 
 void Worker::WaitForExit(std::chrono::milliseconds timeout) {
@@ -150,50 +152,24 @@ void Worker::ObserveProcessExit() noexcept {
   run_->WorkerExited(exit_code);
 }
 
-Frame Worker::ReadViewCallback() {
-  return ReadFrame([this](std::span<std::byte> bytes) {
-    ReadAll(view_callback_input_.get(), bytes, ErrorCode::WorkerExited, "Cannot read view callback");
-  });
+MuxTransport::ReadFn Worker::MakeReader() {
+  const HANDLE pipe = from_worker_.get();
+  return [pipe](std::span<std::byte> bytes) {
+    ReadAll(pipe, bytes, ErrorCode::WorkerExited, "Cannot read worker frame");
+  };
 }
 
-void Worker::WriteViewCallbackReply(const Frame& frame) {
-  WriteFrame([this](std::span<const std::byte> bytes) {
-    WriteAll(view_callback_output_.get(), bytes, ErrorCode::WorkerExited, "Cannot write view callback reply");
-  }, frame);
+MuxTransport::WriteFn Worker::MakeWriter() {
+  const HANDLE pipe = to_worker_.get();
+  return [pipe](std::span<const std::byte> bytes) {
+    WriteAll(pipe, bytes, ErrorCode::WorkerExited, "Cannot write worker frame");
+  };
 }
 
-void Worker::CloseViewCallbackChannel() noexcept {
-  view_callback_output_.reset();
-  view_callback_input_.reset();
+MuxTransport::InterruptFn Worker::MakeInterrupter() {
+  return [](std::thread::native_handle_type handle, bool) { CancelSynchronousIo(handle); };
 }
 
-Frame Worker::Exchange(const Frame& request, Deadline deadline, std::stop_token stop,
-                        const std::shared_ptr<CallGrants>& grants) {
-  StreamIo stream_io;
-  // A separate pipe helper lets the request thread enforce the I/O deadline.
-  return ExchangeFrames(request, deadline, stop, grants, request.synchronous ? &stream_io : nullptr,
-                        [this, deadline, activate = request.code == static_cast<std::uint32_t>(Command::Activate)]
-                        (const Frame& outgoing) {
-    std::packaged_task<Frame()> exchange([this, &outgoing] {
-      WriteFrame([this](std::span<const std::byte> bytes) {
-        WriteAll(to_worker_.get(), bytes, ErrorCode::WorkerExited, "Cannot write worker frame");
-      }, outgoing);
-      return ReadFrame([this](std::span<std::byte> bytes) {
-        ReadAll(from_worker_.get(), bytes, ErrorCode::WorkerExited, "Cannot read worker frame");
-      });
-    });
-    auto result = exchange.get_future();
-    std::jthread io(std::move(exchange));
-    if (result.wait_until(deadline) != std::future_status::ready) {
-      // Interrupt blocked pipe I/O so the thread can join before the frame goes out of scope.
-      const Error error(ErrorCode::DeadlineExceeded, "The plugin worker exceeded the request deadline");
-      ObserveRequestFailure(activate, error);
-      Stop();
-      CancelSynchronousIo(io.native_handle());
-      throw error;
-    }
-    return result.get();
-  });
-}
+void Worker::CloseTransportHandles() noexcept {}
 
 } // namespace huxerui::pluginkit::detail

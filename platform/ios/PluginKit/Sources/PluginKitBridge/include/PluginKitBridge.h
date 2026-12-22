@@ -16,7 +16,7 @@ enum hpk_ios_operation_v1 {
 
 /* The Swift host bridge copies strings and retains descriptors before returning. */
 typedef void (*hpk_ios_submit_v1)(uint64_t request, uint32_t operation, const char* bundle_id,
-                                 uint64_t session, uint64_t view, int stream, int callbacks);
+                                 uint64_t session, uint64_t view, int stream);
 void hpk_ios_register_host_v1(hpk_ios_submit_v1 submit);
 void hpk_ios_publish_candidates_v1(const char* json);
 void hpk_ios_complete_v1(uint64_t request, int32_t status, const char* error);
@@ -28,7 +28,7 @@ int hpk_ios_configure_extension_v1(const char* bundle, const char* executable, c
                                    hpk_ios_query_v1 query);
 
 /* The extension bridge consumes received descriptors, including on failure. */
-int hpk_ios_extension_request_v1(uint32_t operation, uint64_t session, uint64_t view, int stream, int callbacks);
+int hpk_ios_extension_request_v1(uint32_t operation, uint64_t session, uint64_t view, int stream);
 
 #ifdef __cplusplus
 }

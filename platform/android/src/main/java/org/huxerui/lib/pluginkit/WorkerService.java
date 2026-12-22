@@ -26,9 +26,8 @@ public abstract class WorkerService extends Service {
             if (code == PluginKit.TERMINATE) { Process.killProcess(Process.myPid()); return true; }
             String path = data.readString();
             try (ParcelFileDescriptor socket = ParcelFileDescriptor.CREATOR.createFromParcel(data);
-                 ParcelFileDescriptor module = ParcelFileDescriptor.CREATOR.createFromParcel(data);
-                 ParcelFileDescriptor viewCallbacks = ParcelFileDescriptor.CREATOR.createFromParcel(data)) {
-                PluginKit.nativeOpen(path, socket.detachFd(), module.detachFd(), viewCallbacks.detachFd());
+                 ParcelFileDescriptor module = ParcelFileDescriptor.CREATOR.createFromParcel(data)) {
+                PluginKit.nativeOpen(path, socket.detachFd(), module.detachFd());
                 reply.writeNoException();
                 return true;
             } catch (Exception error) { throw new IllegalStateException("Cannot open plugin channel", error); }

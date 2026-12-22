@@ -79,7 +79,7 @@ private func complete(_ request: UInt64, _ error: String? = nil, status: Int32 =
 
 @available(iOS 26.0, *)
 private func submit(_ request: UInt64, _ operation: UInt32, _ bundle: UnsafePointer<CChar>?,
-                    _ session: UInt64, _ view: UInt64, _ stream: Int32, _ callbacks: Int32) {
+                    _ session: UInt64, _ view: UInt64, _ stream: Int32) {
     if operation == HPK_IOS_CLOSE.rawValue {
         HostBridge.shared.close(session)
         return
@@ -90,9 +90,9 @@ private func submit(_ request: UInt64, _ operation: UInt32, _ bundle: UnsafePoin
     xpc_dictionary_set_uint64(raw, "operation", UInt64(operation))
     xpc_dictionary_set_uint64(raw, "session", session)
     xpc_dictionary_set_uint64(raw, "view", view)
-    for (name, descriptor) in [("stream", stream), ("callbacks", callbacks)] where descriptor >= 0 {
-        guard let boxed = xpc_fd_create(descriptor) else { complete(request, "Cannot retain socket for XPC"); return }
-        xpc_dictionary_set_value(raw, name, boxed)
+    if stream >= 0 {
+        guard let boxed = xpc_fd_create(stream) else { complete(request, "Cannot retain socket for XPC"); return }
+        xpc_dictionary_set_value(raw, "stream", boxed)
     }
     let message = XPCDictionary(raw)
     if operation == HPK_IOS_OPEN.rawValue || operation == HPK_IOS_DESCRIBE.rawValue {
@@ -238,7 +238,7 @@ private final class ExtensionPeer: @unchecked Sendable {
                     guard session == id else { return -1 }
                 }
                 let status = hpk_ios_extension_request_v1(operation, id, view,
-                    xpc_dictionary_dup_fd(raw, "stream"), xpc_dictionary_dup_fd(raw, "callbacks"))
+                    xpc_dictionary_dup_fd(raw, "stream"))
                 if status == 0 && operation == HPK_IOS_OPEN.rawValue { session = id }
                 return status
             }
@@ -251,7 +251,7 @@ private final class ExtensionPeer: @unchecked Sendable {
         lock.withLock {
             guard let id = session else { return }
             session = nil
-            _ = hpk_ios_extension_request_v1(HPK_IOS_CLOSE.rawValue, id, 0, -1, -1)
+            _ = hpk_ios_extension_request_v1(HPK_IOS_CLOSE.rawValue, id, 0, -1)
         }
     }
 }

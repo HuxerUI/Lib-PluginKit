@@ -38,7 +38,7 @@ std::uint64_t NextIdentifier() {
 }
 
 void SendIOS(std::uint32_t operation, const std::string& bundle, std::uint64_t session, std::uint64_t view,
-             int stream, int callbacks, Deadline deadline, std::stop_token stop) {
+             int stream, Deadline deadline, std::stop_token stop) {
   if (stop.stop_requested()) throw Error(ErrorCode::Cancelled, "The iOS extension request was cancelled");
   if (deadline <= std::chrono::steady_clock::now()) {
     throw Error(ErrorCode::DeadlineExceeded, "The iOS extension request exceeded its deadline");
@@ -51,7 +51,7 @@ void SendIOS(std::uint32_t operation, const std::string& bundle, std::uint64_t s
   if (!submit) throw Error(ErrorCode::UnsupportedMode, "Configure the iOS App Extension host before creating PluginManager");
   bridge.replies.emplace(request, reply);
   lock.unlock();
-  submit(request, operation, bundle.c_str(), session, view, stream, callbacks);
+  submit(request, operation, bundle.c_str(), session, view, stream);
   lock.lock();
   reply->ready.wait_until(lock, stop, deadline, [&] { return reply->completed; });
   bridge.replies.erase(request);
@@ -71,7 +71,7 @@ void SendIOSClose(std::uint32_t operation, const std::string& bundle, std::uint6
     std::lock_guard lock(bridge.mutex);
     submit = bridge.submit;
   }
-  if (submit) submit(0, operation, bundle.c_str(), session, view, -1, -1);
+  if (submit) submit(0, operation, bundle.c_str(), session, view, -1);
 }
 
 } // namespace
@@ -179,7 +179,7 @@ IOSRelease DescribeIOSRelease(std::string_view bundle, std::stop_token stop) {
     ~CloseProbe() { SendIOSClose(HPK_IOS_CLOSE, identity, session); }
   } close{identity, session};
   auto [local, peer] = WorkerSocketPair();
-  SendIOS(HPK_IOS_DESCRIBE, identity, session, 0, peer.get(), -1, deadline, stop);
+  SendIOS(HPK_IOS_DESCRIBE, identity, session, 0, peer.get(), deadline, stop);
   peer.reset();
   return ReadIOSRelease(bundle, SocketStream(local.get(), deadline, stop));
 }
@@ -196,11 +196,9 @@ IOSSession::~IOSSession() { Close(); }
 IOSRelease IOSSession::Open(Deadline deadline, std::stop_token stop) {
   if (!IOSCandidateAvailable(bundle_)) throw Error(ErrorCode::Disabled, "The system extension is disabled or unavailable");
   auto [command, command_peer] = WorkerSocketPair();
-  auto [callbacks, callback_peer] = WorkerSocketPair();
-  channels_ = std::make_shared<IOSChannels>(IOSChannels{std::move(command), std::move(callbacks)});
-  SendIOS(HPK_IOS_OPEN, bundle_, id_, 0, command_peer.get(), callback_peer.get(), deadline, stop);
+  channels_ = std::make_shared<IOSChannels>(IOSChannels{std::move(command)});
+  SendIOS(HPK_IOS_OPEN, bundle_, id_, 0, command_peer.get(), deadline, stop);
   command_peer.reset();
-  callback_peer.reset();
   return ReadIOSRelease(bundle_, SocketStream(channels_->command.get(), deadline, stop));
 }
 
@@ -208,7 +206,7 @@ std::uint64_t IOSSession::OpenView(int peer, Deadline deadline, std::stop_token 
   if (closed_) throw Error(ErrorCode::Closed, "The iOS plugin session is closed");
   const auto token = ++next_view_;
   try {
-    SendIOS(HPK_IOS_OPEN_VIEW, bundle_, id_, token, peer, -1, deadline, stop);
+    SendIOS(HPK_IOS_OPEN_VIEW, bundle_, id_, token, peer, deadline, stop);
   } catch (...) {
     CloseView(token);
     throw;
@@ -224,7 +222,6 @@ void IOSSession::Close() noexcept {
   if (closed_.exchange(true)) return;
   if (channels_) {
     ::shutdown(channels_->command.get(), SHUT_RDWR);
-    ::shutdown(channels_->callbacks.get(), SHUT_RDWR);
   }
   {
     auto& bridge = HostBridge();

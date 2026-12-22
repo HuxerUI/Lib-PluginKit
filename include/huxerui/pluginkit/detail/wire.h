@@ -8,13 +8,22 @@
 
 #include <huxerui/data.h>
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
 #include <concepts>
 #include <limits>
+#include <map>
 #include <new>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace huxerui::pluginkit {
@@ -236,10 +245,72 @@ struct Codec<bool, Interface> {
   }
 };
 
+// IEEE 754 binary32 (CBOR major 7, AI=26); canonicalizes NaN payloads to quiet NaN on write.
+template<class Interface>
+struct Codec<float, Interface> {
+  static void Write(Writer& writer, float value) {
+    if (std::isnan(value)) value = std::numeric_limits<float>::quiet_NaN();
+    writer.Byte(0xfa);
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    for (unsigned i = 4; i > 0; --i) writer.Byte(static_cast<std::uint8_t>(bits >> ((i - 1) * 8)));
+  }
+
+  static float Read(Reader& reader) {
+    if (reader.Byte() != 0xfa) Reader::Invalid();
+    std::uint32_t bits = 0;
+    for (unsigned i = 0; i < 4; ++i) bits = (bits << 8) | reader.Byte();
+    return std::bit_cast<float>(bits);
+  }
+};
+
+// IEEE 754 binary64 (CBOR major 7, AI=27); canonicalizes NaN payloads to quiet NaN on write.
+template<class Interface>
+struct Codec<double, Interface> {
+  static void Write(Writer& writer, double value) {
+    if (std::isnan(value)) value = std::numeric_limits<double>::quiet_NaN();
+    writer.Byte(0xfb);
+    const auto bits = std::bit_cast<std::uint64_t>(value);
+    for (unsigned i = 8; i > 0; --i) writer.Byte(static_cast<std::uint8_t>(bits >> ((i - 1) * 8)));
+  }
+
+  static double Read(Reader& reader) {
+    if (reader.Byte() != 0xfb) Reader::Invalid();
+    std::uint64_t bits = 0;
+    for (unsigned i = 0; i < 8; ++i) bits = (bits << 8) | reader.Byte();
+    return std::bit_cast<double>(bits);
+  }
+};
+
+// Encodes huxerui::Bytes (std::vector<std::byte>) as a CBOR byte string instead of an element array.
+template<class Interface>
+struct Codec<Bytes, Interface> {
+  static void Write(Writer& writer, const Bytes& value) { writer.Blob(value); }
+  static Bytes Read(Reader& reader) { return reader.Blob(); }
+};
+
+template<class Interface>
+struct Codec<std::span<const std::byte>, Interface> {
+  static void Write(Writer& writer, std::span<const std::byte> value) { writer.Blob(value); }
+};
+
 template<class Interface>
 struct Codec<std::string, Interface> {
   static void Write(Writer& writer, const std::string& value) { writer.Text(value); }
   static std::string Read(Reader& reader) { return reader.Text(); }
+};
+
+template<class Interface>
+struct Codec<std::string_view, Interface> {
+  static void Write(Writer& writer, std::string_view value) { writer.Text(value); }
+};
+
+template<class Interface>
+struct Codec<std::monostate, Interface> {
+  static void Write(Writer& writer, std::monostate) { writer.Byte(0xf6); }
+  static std::monostate Read(Reader& reader) {
+    if (!reader.TakeNull()) Reader::Invalid();
+    return {};
+  }
 };
 
 // Activation settings use one encoded value map for the worker request and the plugin ABI.
@@ -279,6 +350,7 @@ private:
 };
 
 template<class T, class Interface>
+  requires (!std::same_as<T, std::byte>)
 struct Codec<std::vector<T>, Interface> {
   static void Write(Writer& writer, const std::vector<T>& values) {
     writer.Array(values.size());
@@ -310,6 +382,167 @@ struct Codec<std::optional<T>, Interface> {
     if (reader.TakeNull()) return std::nullopt;
     reader.Record(1);
     return std::optional<T>(std::in_place, Codec<T, Interface>::Read(reader));
+  }
+};
+
+template<std::size_t N, class Interface>
+struct Codec<std::array<std::byte, N>, Interface> {
+  static void Write(Writer& writer, const std::array<std::byte, N>& values) {
+    writer.Blob(values);
+  }
+
+  static std::array<std::byte, N> Read(Reader& reader) {
+    const auto blob = reader.Blob();
+    if (blob.size() != N) Reader::Invalid();
+    std::array<std::byte, N> values{};
+    std::copy(blob.begin(), blob.end(), values.begin());
+    return values;
+  }
+};
+
+template<class T, std::size_t N, class Interface>
+  requires (!std::same_as<T, std::byte>)
+struct Codec<std::array<T, N>, Interface> {
+  static void Write(Writer& writer, const std::array<T, N>& values) {
+    writer.Array(N);
+    for (const auto& value : values) Codec<T, Interface>::Write(writer, value);
+  }
+
+  static std::array<T, N> Read(Reader& reader) {
+    reader.Record(N);
+    if constexpr (std::default_initializable<T>) {
+      std::array<T, N> values{};
+      for (std::size_t i = 0; i < N; ++i) values[i] = Codec<T, Interface>::Read(reader);
+      return values;
+    } else {
+      return ReadNonDefault(reader, std::make_index_sequence<N>{});
+    }
+  }
+
+private:
+  template<std::size_t... I>
+  static std::array<T, N> ReadNonDefault(Reader& reader, std::index_sequence<I...>) {
+    return {(static_cast<void>(I), Codec<T, Interface>::Read(reader))...};
+  }
+};
+
+template<class A, class B, class Interface>
+struct Codec<std::pair<A, B>, Interface> {
+  static void Write(Writer& writer, const std::pair<A, B>& value) {
+    writer.Array(2);
+    Codec<A, Interface>::Write(writer, value.first);
+    Codec<B, Interface>::Write(writer, value.second);
+  }
+
+  static std::pair<A, B> Read(Reader& reader) {
+    reader.Record(2);
+    auto first = Codec<A, Interface>::Read(reader);
+    auto second = Codec<B, Interface>::Read(reader);
+    return {std::move(first), std::move(second)};
+  }
+};
+
+template<class... Ts, class Interface>
+struct Codec<std::tuple<Ts...>, Interface> {
+  static void Write(Writer& writer, const std::tuple<Ts...>& value) {
+    writer.Array(sizeof...(Ts));
+    std::apply([&](const auto&... items) { (Codec<Ts, Interface>::Write(writer, items), ...); }, value);
+  }
+
+  static std::tuple<Ts...> Read(Reader& reader) {
+    reader.Record(sizeof...(Ts));
+    return std::tuple<Ts...>{Codec<Ts, Interface>::Read(reader)...};
+  }
+};
+
+template<class K, class V, class Interface>
+struct Codec<std::map<K, V>, Interface> {
+  static void Write(Writer& writer, const std::map<K, V>& values) {
+    writer.Array(values.size());
+    for (const auto& [key, value] : values) {
+      writer.Array(2);
+      Codec<K, Interface>::Write(writer, key);
+      Codec<V, Interface>::Write(writer, value);
+    }
+  }
+
+  static std::map<K, V> Read(Reader& reader) {
+    const auto count = reader.Array();
+    std::map<K, V> values;
+    for (std::size_t i = 0; i < count; ++i) {
+      reader.Record(2);
+      auto key = Codec<K, Interface>::Read(reader);
+      auto value = Codec<V, Interface>::Read(reader);
+      if (!values.emplace(std::move(key), std::move(value)).second) Reader::Invalid();
+    }
+    return values;
+  }
+};
+
+template<class K, class V, class Interface>
+struct Codec<std::unordered_map<K, V>, Interface> {
+  static void Write(Writer& writer, const std::unordered_map<K, V>& values) {
+    writer.Array(values.size());
+    for (const auto& [key, value] : values) {
+      writer.Array(2);
+      Codec<K, Interface>::Write(writer, key);
+      Codec<V, Interface>::Write(writer, value);
+    }
+  }
+
+  static std::unordered_map<K, V> Read(Reader& reader) {
+    const auto count = reader.Array();
+    std::unordered_map<K, V> values;
+    values.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      reader.Record(2);
+      auto key = Codec<K, Interface>::Read(reader);
+      auto value = Codec<V, Interface>::Read(reader);
+      if (!values.emplace(std::move(key), std::move(value)).second) Reader::Invalid();
+    }
+    return values;
+  }
+};
+
+template<class... Ts, class Interface>
+struct Codec<std::variant<Ts...>, Interface> {
+  static void Write(Writer& writer, const std::variant<Ts...>& value) {
+    if (value.valueless_by_exception()) throw Error(ErrorCode::InvalidArgument, "Variant is valueless");
+    writer.Array(2);
+    Codec<std::uint32_t>::Write(writer, static_cast<std::uint32_t>(value.index()));
+    WriteAlternative<0>(writer, value);
+  }
+
+  static std::variant<Ts...> Read(Reader& reader) {
+    reader.Record(2);
+    const auto index = Codec<std::uint32_t>::Read(reader);
+    if (index >= sizeof...(Ts)) Reader::Invalid();
+    return ReadAlternative<0>(reader, index);
+  }
+
+private:
+  template<std::size_t I>
+  static void WriteAlternative(Writer& writer, const std::variant<Ts...>& value) {
+    if constexpr (I < sizeof...(Ts)) {
+      if (value.index() == I) {
+        using Alt = std::variant_alternative_t<I, std::variant<Ts...>>;
+        Codec<Alt, Interface>::Write(writer, std::get<I>(value));
+        return;
+      }
+      WriteAlternative<I + 1>(writer, value);
+    }
+  }
+
+  template<std::size_t I>
+  static std::variant<Ts...> ReadAlternative(Reader& reader, std::uint32_t index) {
+    if constexpr (I < sizeof...(Ts)) {
+      if (index == I) {
+        using Alt = std::variant_alternative_t<I, std::variant<Ts...>>;
+        return std::variant<Ts...>(std::in_place_index<I>, Codec<Alt, Interface>::Read(reader));
+      }
+      return ReadAlternative<I + 1>(reader, index);
+    }
+    Reader::Invalid();
   }
 };
 

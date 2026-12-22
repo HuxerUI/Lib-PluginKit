@@ -832,6 +832,7 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
   fs::path profile;
   std::optional<RuntimeDesc> runtime;
   TaskScope callbacks;
+  const std::thread::id app_thread = std::this_thread::get_id();
   const std::shared_ptr<PluginEvents> events;
   Handle ownership;
   mutable std::mutex mutex;
@@ -979,6 +980,10 @@ RuntimeDesc::RuntimeDesc(std::optional<File> executable) : executable_(std::move
 
 PluginManager::PluginManager(const File& profile, const std::optional<RuntimeDesc>& runtime, TaskScope callbacks)
     : impl_(std::make_shared<Impl>(profile, runtime, std::move(callbacks))) {}
+
+TaskScope PluginManager::CallbackTaskScope() const { return impl_->callbacks; }
+
+std::thread::id PluginManager::ApplicationThread() const noexcept { return impl_->app_thread; }
 
 PluginManager::~PluginManager() {
   {
@@ -1977,7 +1982,7 @@ std::shared_ptr<ExtensionTarget> PluginManager::Create(std::string_view point, C
     const auto admission = impl_->admissions.try_emplace(plugin->first).first->second.get_token();
     return MakeWorkerExtension([impl = impl_, id = plugin->first, admission](Deadline deadline, std::stop_token stop) {
       return impl->StartWorker(id, admission, deadline, stop);
-    }, timeout, admission, ExtensionPayload(point, selected->ordinal_));
+    }, timeout, admission, ExtensionPayload(point, selected->ordinal_), impl_->app_thread);
   }
 
 #if HPK_PLATFORM_IOS
@@ -2026,7 +2031,7 @@ std::shared_ptr<LocalPlugin> PluginManager::Impl::MakeLocal(const Installed& ins
     }
     return *binding;
   };
-  return CreateLocalPlugin(callbacks, std::move(load), std::move(startup), ApprovedServices(installed),
+  return CreateLocalPlugin(callbacks, app_thread, std::move(load), std::move(startup), ApprovedServices(installed),
                            std::move(start), std::move(run));
 }
 #endif

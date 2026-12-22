@@ -10,6 +10,7 @@
 #include <huxerui/app.h>
 #include <huxerui/file.h>
 #include <huxerui/pluginkit/detail/extension.h>
+#include <huxerui/pluginkit/detail/subscription.h>
 #include <huxerui/resource.h>
 
 #include <algorithm>
@@ -84,43 +85,45 @@ private:
 
 /// @brief Synchronously obtains a typed handle for a host service.
 ///
-/// Call service methods through operator->(). The binding resolves the current invocation or mounted view
-/// and checks the package's grant when the method runs. Await Task methods from a managed invocation or
-/// launch them through the mounted view's UseTaskScope().
-/// Synchronous service methods require a synchronous managed in-process invocation.
-/// @tparam Interface Host service interface with a Contract specialization. Worker and mounted view calls require
-/// HPK_REMOTE bindings.
-/// @return Typed handle that resolves the current invocation or mounted view on use.
-/// @see PluginManager::ProvideService(), InstallOptions
+/// Call service methods through operator->(). The binding resolves the current invocation, mounted view, or
+/// headless subscription and checks the package's grant when the method runs. Await Task methods from a managed
+/// invocation, a mounted view's UseTaskScope(), or a coroutine started with SubscriptionContext::Launch().
+/// Synchronous service methods require a synchronous invocation (in-process, or from a background thread in worker mode).
+/// @tparam Interface Host service interface with a Contract specialization. Worker, mounted view, and subscription
+/// calls require HPK_REMOTE bindings.
+/// @return Typed handle that resolves the current scope on use.
+/// @see PluginManager::ProvideService(), InstallOptions, SubscriptionContext
 template<class Interface>
 ServiceHandle<Interface> GetService() {
   return {};
 }
 
-/// @brief Reads the stop token for the current managed plugin invocation.
+/// @brief Reads the stop token for the current managed plugin invocation or subscription coroutine.
 ///
-/// Await from the plugin Task or an awaited child Task. In-process cancellation, an active call's deadline,
-/// or shutdown can request cooperative stop. A worker call has an empty token and the host can terminate
-/// its worker on cancellation.
-/// @return Task yielding the invocation's stop token.
-/// @throws Error With ServiceUnavailable if the Task runs outside a managed plugin invocation.
-/// @see RunInvocationWorker()
+/// Await from the plugin Task, an awaited child Task, or a coroutine launched via SubscriptionContext::Launch().
+/// Cancellation, an active call's deadline, scope closure, or shutdown triggers cooperative stop in both
+/// InProcess and WorkerProcess modes. When a worker call unwinds within the cancellation grace period, the
+/// worker process stays alive without restarting.
+/// @return Task yielding the current scope's stop token.
+/// @throws Error With ServiceUnavailable if the Task runs outside a managed plugin invocation or subscription.
+/// @see RunInvocationWorker(), SubscriptionContext::StopToken()
 inline Task<std::stop_token> GetInvocationStopToken() {
   co_return detail::FindInvocation(co_await detail::CurrentTaskExecution{}).stop;
 }
 
-/// @brief Runs blocking work tied to a managed plugin Task.
+/// @brief Runs blocking work tied to a managed plugin Task or subscription coroutine.
 ///
-/// Use this when a background callable borrows the in-process instance or its PluginContext. PluginKit
-/// retains them until the callable finishes, even if the awaiting Task is cancelled. The callable should
-/// check the stop token and exit promptly so teardown can finish. In a worker process the token is empty.
-/// Keep host service and receiver calls on the application Task.
+/// Use this when a background callable borrows the plugin instance or its PluginContext. In both InProcess and
+/// WorkerProcess modes, PluginKit passes the active stop token and tracks the background lease until the callable
+/// exits so the instance is not destroyed mid-execution. Check the stop token and exit promptly so cancellation
+/// and teardown finish within the grace period. Keep host service and receiver calls on the application Task.
 /// @tparam Work Callable accepting a leading std::stop_token followed by the supplied arguments.
 /// @tparam Args Types of the arguments passed to the callable after the token.
 /// @param work Callable owned by the returned Task.
 /// @param args Arguments copied or moved into the returned Task.
 /// @return Lazy Task yielding the callable's result.
-/// @throws Error With ServiceUnavailable if run outside an invocation, or Closed if it is closing.
+/// @throws Error With ServiceUnavailable if run outside a managed scope, or Closed if it is closing.
+/// @see GetInvocationStopToken(), SubscriptionContext::RunWorker()
 template<class Work, class... Args>
 auto RunInvocationWorker(Work&& work, Args&&... args) {
   return detail::RunPluginWorker(std::forward<Work>(work), std::forward<Args>(args)...);
@@ -156,6 +159,9 @@ inline constexpr char CppAbi[] = HPK_SDK_ABI
 #endif
     ;
 
+#undef HPK_STRINGIFY
+#undef HPK_STRINGIFY_VALUE
+
 inline const void* RuntimeIdentity() noexcept {
   try {
     return &huxerui::detail::CurrentApplication();
@@ -163,9 +169,6 @@ inline const void* RuntimeIdentity() noexcept {
     return nullptr;
   }
 }
-
-#undef HPK_STRINGIFY
-#undef HPK_STRINGIFY_VALUE
 
 struct PluginContextAccess {
   static std::unique_ptr<PluginContext> Create(const hpk_plugin_context_v1& context) {
@@ -186,28 +189,6 @@ struct PluginContextAccess {
   }
 };
 
-template<class Interface>
-Task<void> DispatchPlugin(Interface& instance, const hpk_host_v1* host, std::uint64_t invocation,
-                          std::uint32_t operation, Bytes request,
-                          hpk_complete_v1 complete, void* user, std::int32_t (*status)(const Error&) noexcept) {
-  try {
-    Bytes bytes;
-    {
-      const auto execution = co_await CurrentTaskExecution{};
-      const HostInvocation context{host, invocation, execution};
-      const Invocation call{execution, HostEndpoint(context), nullptr, nullptr, {}};
-      InvocationScope scope(call);
-      bytes = co_await Contract<Interface>::Dispatch(instance, operation, std::move(request), context);
-    }
-    complete(user, HPK_OK, {reinterpret_cast<const std::uint8_t*>(bytes.data()),
-                            static_cast<std::uint32_t>(bytes.size())});
-  } catch (const Error& error) {
-    complete(user, static_cast<std::uint32_t>(status(error)), {});
-  } catch (...) {
-    complete(user, HPK_PLUGIN_FAILED, {});
-  }
-}
-
 inline std::int32_t PluginStatus(const Error& error) noexcept {
   switch (error.Code()) {
     case ErrorCode::PayloadTooLarge: return HPK_PAYLOAD_TOO_LARGE;
@@ -221,7 +202,82 @@ inline std::int32_t PluginStatus(const Error& error) noexcept {
     case ErrorCode::CallbackUnavailable: return HPK_CALLBACK_UNAVAILABLE;
     case ErrorCode::Busy: return HPK_BUSY;
     case ErrorCode::Io: return HPK_IO;
+    case ErrorCode::Cancelled: return HPK_CANCELLED;
     default: return HPK_PLUGIN_FAILED;
+  }
+}
+
+/// Tracks one admitted worker invocation, its cooperative stop token, and background worker leases.
+struct WorkerCall {
+  std::stop_source stop;
+  TaskHandle task;
+  // Weak sentinel owned by the DispatchPlugin coroutine frame so cancellation waits for frame unwind.
+  std::weak_ptr<int> running;
+  std::vector<std::shared_ptr<void>> background;
+  hpk_complete_v1 complete = nullptr;
+  void* user = nullptr;
+  bool completed = false;
+  bool cancelling = false;
+
+  void Complete(std::uint32_t status, hpk_buffer_v1 buffer) noexcept {
+    if (std::exchange(completed, true)) return;
+    complete(user, status, buffer);
+  }
+
+  bool HasBackgroundWork() const noexcept {
+    return std::ranges::any_of(background, [](const auto& lease) { return lease.use_count() > 1; });
+  }
+
+  static void TrackBackground(void* owner, std::shared_ptr<void> lease) {
+    auto& call = *static_cast<WorkerCall*>(owner);
+    std::erase_if(call.background, [](const auto& active) { return active.use_count() == 1; });
+    call.background.push_back(std::move(lease));
+  }
+};
+
+inline Task<void> DrainWorkerCall(std::shared_ptr<WorkerCall> call) {
+  while (!call->completed && (!call->running.expired() || call->HasBackgroundWork())) {
+    co_await Delay(std::chrono::milliseconds(1));
+  }
+  call->Complete(HPK_CANCELLED, {});
+}
+
+inline void CancelWorkerCall(const std::shared_ptr<WorkerCall>& call) noexcept {
+  if (!call) return;
+  call->stop.request_stop();
+  if (call->completed || std::exchange(call->cancelling, true)) return;
+  call->task.Cancel();
+  if (call->running.expired() && !call->HasBackgroundWork()) {
+    call->Complete(HPK_CANCELLED, {});
+    return;
+  }
+  try {
+    (void)UseApplicationTaskScope().Launch(DrainWorkerCall(call));
+  } catch (...) {
+    if (call->running.expired() && !call->HasBackgroundWork()) call->Complete(HPK_CANCELLED, {});
+  }
+}
+
+template<class Interface>
+Task<void> DispatchPlugin(Interface& instance, const hpk_host_v1* host, std::uint64_t invocation,
+                          std::uint32_t scope_id, std::uint32_t operation, Bytes request,
+                          std::shared_ptr<WorkerCall> state, std::shared_ptr<int>) {
+  try {
+    Bytes bytes;
+    {
+      const auto execution = co_await CurrentTaskExecution{};
+      const HostInvocation context{host, invocation, execution, scope_id};
+      const Invocation call{execution, HostEndpoint(context), state.get(), nullptr, state->stop.get_token(),
+                            nullptr, WorkerCall::TrackBackground};
+      InvocationScope scope(call);
+      bytes = co_await Contract<Interface>::Dispatch(instance, operation, std::move(request), context);
+    }
+    state->Complete(HPK_OK, {reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                             static_cast<std::uint32_t>(bytes.size())});
+  } catch (const Error& error) {
+    state->Complete(static_cast<std::uint32_t>(PluginStatus(error)), {});
+  } catch (...) {
+    state->Complete(HPK_PLUGIN_FAILED, {});
   }
 }
 
@@ -229,7 +285,7 @@ template<void (*OnActivate)(const PluginContext&), void (*OnDeactivate)(const Pl
 constexpr hpk_plugin_v1 BindPlugin(const std::array<hpk_extension_v1, Count>& extensions) noexcept {
   static_assert(Count > 0 && Count <= HPK_MAX_EXTENSIONS);
   return {
-      sizeof(hpk_plugin_v1), HPK_ABI_VERSION,
+      sizeof(hpk_plugin_v1), HPK_ABI_VERSION, sizeof(hpk_plugin_context_v1),
       HPK_IN_PROCESS | (std::ranges::all_of(extensions, [](const auto& entry) { return entry.invoke != nullptr; })
           ? HPK_WORKER_PROCESS : 0u),
       CppAbi, static_cast<std::uint32_t>(Count), extensions.data(), RuntimeIdentity,
@@ -239,6 +295,17 @@ constexpr hpk_plugin_v1 BindPlugin(const std::array<hpk_extension_v1, Count>& ex
           auto context = PluginContextAccess::Create(*input);
           if constexpr (OnActivate != nullptr) OnActivate(*context);
           *activation = context.release();
+          return HPK_OK;
+        } catch (const Error& error) {
+          return PluginStatus(error);
+        } catch (...) {
+          return HPK_PLUGIN_FAILED;
+        }
+      },
+      [](void* activation) noexcept -> std::int32_t {
+        const std::unique_ptr<PluginContext> context(static_cast<PluginContext*>(activation));
+        try {
+          if constexpr (OnDeactivate != nullptr) OnDeactivate(*context);
           return HPK_OK;
         } catch (const Error& error) {
           return PluginStatus(error);
@@ -258,18 +325,13 @@ constexpr hpk_plugin_v1 BindPlugin(const std::array<hpk_extension_v1, Count>& ex
         return new InvocationScope(*static_cast<const Invocation*>(context));
       },
       [](void* registration) noexcept { delete static_cast<InvocationScope*>(registration); },
-      [](void* activation) noexcept -> std::int32_t {
-        const std::unique_ptr<PluginContext> context(static_cast<PluginContext*>(activation));
-        try {
-          if constexpr (OnDeactivate != nullptr) OnDeactivate(*context);
-          return HPK_OK;
-        } catch (const Error& error) {
-          return PluginStatus(error);
-        } catch (...) {
-          return HPK_PLUGIN_FAILED;
-        }
+      [](void* call_handle) noexcept {
+        if (!call_handle) return;
+        CancelWorkerCall(*static_cast<std::shared_ptr<WorkerCall>*>(call_handle));
       },
-      sizeof(hpk_plugin_context_v1),
+      [](void* call_handle) noexcept {
+        delete static_cast<std::shared_ptr<WorkerCall>*>(call_handle);
+      },
   };
 }
 
@@ -310,21 +372,41 @@ constexpr hpk_extension_v1 BindExtension(ExtensionPoint<Interface> point) noexce
           return HPK_PLUGIN_FAILED;
         }
       },
-      remote ? +[](void* instance, const hpk_host_v1* host, std::uint64_t invocation,
+      remote ? +[](void* instance, const hpk_host_v1* host, std::uint64_t invocation, std::uint32_t scope_id,
           std::uint32_t operation, const std::uint8_t* data, std::uint32_t size,
-         hpk_complete_v1 complete, void* user) noexcept -> std::int32_t {
+          hpk_complete_v1 complete, void* user, void** call_handle) noexcept -> std::int32_t {
         if constexpr (remote) {
+          if (call_handle) *call_handle = nullptr;
           try {
-            if (!instance || !host || !invocation || !complete || (size && !data)) return HPK_INVALID_REQUEST;
+            if (!instance || !host || host->struct_size < sizeof(hpk_host_v1) || !invocation || !complete ||
+                (size && !data)) {
+              return HPK_INVALID_REQUEST;
+            }
             if (size > MaxPayload) return HPK_PAYLOAD_TOO_LARGE;
             Bytes request;
             if (size) {
               const auto bytes = std::as_bytes(std::span(data, size));
               request.assign(bytes.begin(), bytes.end());
             }
-            (void)UseApplicationTaskScope().Launch(detail::DispatchPlugin<Interface>(
-                *static_cast<Interface*>(instance), host, invocation, operation, std::move(request),
-                complete, user, detail::PluginStatus));
+            auto state = std::make_shared<detail::WorkerCall>();
+            state->complete = complete;
+            state->user = user;
+            auto running = std::make_shared<int>();
+            state->running = running;
+            std::unique_ptr<std::shared_ptr<detail::WorkerCall>> exported;
+            if (call_handle) {
+              exported = std::make_unique<std::shared_ptr<detail::WorkerCall>>(state);
+              *call_handle = exported.get();
+            }
+            try {
+              state->task = UseApplicationTaskScope().Launch(detail::DispatchPlugin<Interface>(
+                  *static_cast<Interface*>(instance), host, invocation, scope_id, operation, std::move(request),
+                  state, std::move(running)));
+            } catch (...) {
+              if (call_handle) *call_handle = nullptr;
+              throw;
+            }
+            (void)exported.release();
             return HPK_OK;
           } catch (const Error& error) {
             return detail::PluginStatus(error);

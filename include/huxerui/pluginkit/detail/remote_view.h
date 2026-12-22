@@ -13,22 +13,50 @@ inline constexpr char ExtensionViewEntry[] = "view";
 
 class LocalViewEndpoint final : public ViewEndpoint {
 public:
-  explicit LocalViewEndpoint(const std::shared_ptr<ExtensionTarget>& target) : target_(target) {}
+  LocalViewEndpoint(const std::shared_ptr<ExtensionTarget>& target, std::shared_ptr<CallbackScopeGrants> scope_grants = {})
+      : target_(target), scope_grants_(std::move(scope_grants)) {}
 
-  Task<Bytes> Call(std::uint32_t, ContractInfo contract, std::uint32_t operation, Bytes payload) override {
+  Task<Bytes> Call(std::uint32_t slot, ContractInfo contract, std::uint32_t operation, Bytes payload,
+                   std::shared_ptr<CallGrants> stream_grants = {}) override {
     const auto target = target_.lock();
     if (!target) throw Error(ErrorCode::Closed, "The plugin view has been released");
-    co_return co_await target->CallViewService(contract, operation, std::move(payload));
+    if (slot == 0) {
+      co_return co_await target->CallViewService(contract, operation, std::move(payload), std::move(stream_grants));
+    }
+    if (!scope_grants_ || scope_grants_->stop.stop_requested() || !scope_grants_->grants) {
+      throw Error(ErrorCode::ReceiverClosed, "The plugin view receiver is closed");
+    }
+    auto access = scope_grants_->grants->AcquireReceiver(slot, contract);
+    const auto receiver = access.Get<ReceiverRegistration>();
+    CallbackScope scope(co_await CurrentTaskExecution{});
+    co_return co_await receiver.dispatch(receiver.implementation.get(), operation, std::move(payload));
+  }
+
+  Task<IoResult<Bytes>> Stream(std::uint32_t slot, std::uint32_t operation, std::size_t count, Bytes payload) override {
+    if (!scope_grants_ || scope_grants_->stop.stop_requested() || !scope_grants_->grants) {
+      co_return IoResult<Bytes>::Failure({IoErrorCode::Io, "The plugin view stream is closed"});
+    }
+    CallbackScope scope(co_await CurrentTaskExecution{});
+    if (operation == HPK_READ_STREAM) co_return co_await scope_grants_->grants->ReadAsync(slot, count);
+    if (operation == HPK_WRITE_STREAM) {
+      auto res = co_await scope_grants_->grants->WriteAsync(slot, std::move(payload));
+      co_return res.Succeeded() ? IoResult<Bytes>(Bytes{}) : IoResult<Bytes>::Failure(res.Error());
+    }
+    auto res = co_await scope_grants_->grants->CloseAsync(slot);
+    co_return res.Succeeded() ? IoResult<Bytes>(Bytes{}) : IoResult<Bytes>::Failure(res.Error());
   }
 
 private:
   std::weak_ptr<ExtensionTarget> target_;
+  std::shared_ptr<CallbackScopeGrants> scope_grants_;
 };
 
-inline View BindLocalExtensionView(const std::shared_ptr<ExtensionTarget>& target, View view) {
+inline View BindLocalExtensionView(const std::shared_ptr<ExtensionTarget>& target, View view,
+                                   std::shared_ptr<ScopeEndpoint> endpoint = {}) {
   if (!view) return {};
+  if (!endpoint) endpoint = std::make_shared<LocalViewEndpoint>(target);
   // Keep the environment inside a Scope so the host can attach layout modifiers to the returned view.
-  return Scope([services = ViewServices{std::make_shared<LocalViewEndpoint>(target)}, view = std::move(view)] {
+  return Scope([services = ViewServices{std::move(endpoint)}, view = std::move(view)] {
     return ProvideEnvironment(services, view);
   });
 }
@@ -178,10 +206,12 @@ struct WorkerViewConnection {
 
 class WorkerViewEndpoint final : public ViewEndpoint {
 public:
-  Task<Bytes> Call(std::uint32_t slot, ContractInfo contract, std::uint32_t operation, Bytes payload) override {
+  Task<Bytes> Call(std::uint32_t slot, ContractInfo contract, std::uint32_t operation, Bytes payload,
+                   std::shared_ptr<CallGrants> stream_grants = {}) override {
     const auto endpoint = HostEndpoint::Mounted(invocation, slot);
     co_return co_await AwaitCallback<Bytes>([&](CallbackCompletion<Bytes> complete) {
-      endpoint.Start(contract, operation, payload, {}, std::move(complete));
+      endpoint.Start(contract, operation, payload, {}, std::move(complete),
+                     stream_grants ? DispatchPluginStream : nullptr, stream_grants.get());
       return std::function<void()>{};
     });
   }
@@ -199,8 +229,7 @@ using RemoteViewFactory = std::function<View(std::shared_ptr<ViewEndpoint>)>;
 int TakeIOSRenderSocket(std::string_view address);
 #endif
 
-inline Task<void> AttachRemoteExtensionView(HostInvocation invocation, std::uint32_t callback_scope,
-                                            std::string address, RemoteViewFactory factory) {
+inline Task<void> AttachRemoteExtensionView(HostInvocation invocation, std::string address, RemoteViewFactory factory) {
 #if HPK_PLATFORM_IOS
   auto streams = remote_render::AdoptRenderSocket(TakeIOSRenderSocket(address));
   streams.shared_frames.reset();
@@ -218,7 +247,7 @@ inline Task<void> AttachRemoteExtensionView(HostInvocation invocation, std::uint
         };
       }, std::move(streams), [open = &connection->open] { *open = false; }));
   endpoint->invocation.host = invocation.host;
-  const auto status = invocation.host->retain_view(invocation.id, callback_scope, connection.get(),
+  const auto status = invocation.host->retain_scope(invocation.id, invocation.scope_id, connection.get(),
       WorkerViewConnection::Release, WorkerViewConnection::IsOpen, &endpoint->invocation.id);
   if (status) throw Error(static_cast<ErrorCode>(status), "The worker could not retain the plugin view");
   (void)connection.release();

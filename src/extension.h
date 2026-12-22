@@ -29,7 +29,8 @@ struct WorkerStart {
 using WorkerStarter = std::function<WorkerStart(Deadline, std::stop_token)>;
 using LocalStarter = std::function<std::shared_ptr<PluginRun>(PluginStartup&)>;
 
-std::shared_ptr<LocalPlugin> CreateLocalPlugin(TaskScope tasks, std::function<const hpk_plugin_v1&()> load,
+std::shared_ptr<LocalPlugin> CreateLocalPlugin(TaskScope tasks, std::thread::id app_thread,
+                                               std::function<const hpk_plugin_v1&()> load,
                                                PluginStartup startup, std::vector<RegisteredService> services,
                                                LocalStarter start, std::shared_ptr<PluginRun> run);
 void BeginLocalShutdown(const std::shared_ptr<LocalPlugin>& plugin,
@@ -40,6 +41,7 @@ void ValidateLocalPlugin(const std::shared_ptr<LocalPlugin>& plugin);
 std::shared_ptr<ExtensionTarget> MakeLocalExtension(std::shared_ptr<LocalPlugin> plugin,
     std::string point, std::uint32_t ordinal, std::chrono::milliseconds timeout);
 std::shared_ptr<ExtensionTarget> MakeWorkerExtension(WorkerStarter start, std::chrono::milliseconds timeout,
-                                                     std::stop_token admission, Bytes factory);
+                                                     std::stop_token admission, Bytes factory,
+                                                     std::thread::id app_thread);
 
 } // namespace huxerui::pluginkit::detail

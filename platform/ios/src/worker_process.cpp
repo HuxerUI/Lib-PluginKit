@@ -1,6 +1,5 @@
 #include "ios_transport.h"
 
-#include "stream_io.h"
 #include "worker_process.h"
 
 namespace huxerui::pluginkit::detail {
@@ -13,6 +12,7 @@ Worker::Worker(std::string_view system_extension, std::vector<RegisteredService>
   if (release.digest != startup_.identity.digest) {
     throw Error(ErrorCode::PackageChanged, "Inspect and approve the current iOS extension release before calling it");
   }
+  StartMux();
   const auto disconnected = ios_session_->Disconnection();
   interruption_watch_ = std::jthread([this, disconnected](std::stop_token stop) {
     std::mutex mutex;
@@ -31,9 +31,9 @@ Worker::Worker(std::string_view system_extension, std::vector<RegisteredService>
 
 Worker::~Worker() {
   Stop();
+  if (transport_) transport_->Join();
   interruption_watch_.request_stop();
   if (interruption_watch_.joinable()) interruption_watch_.join();
-  if (view_callback_reader_.joinable()) view_callback_reader_.join();
 }
 
 std::optional<std::uint32_t> Worker::Pid() const noexcept { return std::nullopt; }
@@ -43,16 +43,22 @@ bool Worker::Connected() const noexcept {
 }
 
 void Worker::Stop() noexcept {
-  std::lock_guard lock(stop_);
   {
-    std::lock_guard queue_lock(requests_);
-    if (!active_.exchange(false)) return;
+    std::lock_guard lock(stop_);
+    {
+      std::lock_guard queue_lock(state_mutex_);
+      if (!active_.exchange(false)) return;
+    }
+    ios_session_->Close();
   }
-  request_ready_.notify_all();
+  slots_ready_.notify_all();
   generation_stop_.request_stop();
   callback_stop_.request_stop();
-  RevokeViewCallbacks();
-  ios_session_->Close();
+  if (transport_) transport_->Close();
+  const Error closed(shutting_down_ ? ErrorCode::Closed : ErrorCode::WorkerExited,
+                     shutting_down_ ? "The plugin generation is closed" : "The plugin worker exited");
+  RevokeScopes(closed);
+  FailAllRequests(closed);
   run_->WorkerExited(std::nullopt, std::nullopt);
 }
 
@@ -68,29 +74,25 @@ std::uint64_t Worker::OpenRenderEndpoint(int peer, Deadline deadline, std::stop_
 
 void Worker::CloseRenderEndpoint(std::uint64_t token) noexcept { ios_session_->CloseView(token); }
 
-Frame Worker::ReadViewCallback() {
-  const SocketStream stream(ios_session_->Channels().callbacks.get());
-  return ReadFrame([&](std::span<std::byte> bytes) { stream.Read(bytes); });
+MuxTransport::ReadFn Worker::MakeReader() {
+  const int fd = ios_session_->Channels().command.get();
+  return [fd](std::span<std::byte> bytes) { SocketStream(fd).Read(bytes); };
 }
 
-void Worker::WriteViewCallbackReply(const Frame& frame) {
-  const SocketStream stream(ios_session_->Channels().callbacks.get());
-  WriteFrame([&](std::span<const std::byte> bytes) { stream.Write(bytes); }, frame);
+MuxTransport::WriteFn Worker::MakeWriter() {
+  const int fd = ios_session_->Channels().command.get();
+  return [fd](std::span<const std::byte> bytes) { SocketStream(fd).Write(bytes); };
 }
 
-void Worker::CloseViewCallbackChannel() noexcept {
-  ::shutdown(ios_session_->Channels().callbacks.get(), SHUT_RDWR);
+MuxTransport::InterruptFn Worker::MakeInterrupter() {
+  const int fd = ios_session_->Channels().command.get();
+  return [fd](std::thread::native_handle_type, bool) { ::shutdown(fd, SHUT_RDWR); };
 }
 
-Frame Worker::Exchange(const Frame& request, Deadline deadline, std::stop_token stop,
-                       const std::shared_ptr<CallGrants>& grants) {
-  const SocketStream stream(ios_session_->Channels().command.get(), deadline);
-  StreamIo stream_io;
-  return ExchangeFrames(request, deadline, stop, grants, request.synchronous ? &stream_io : nullptr,
-                        [&stream](const Frame& outgoing) {
-    WriteFrame([&stream](std::span<const std::byte> bytes) { stream.Write(bytes); }, outgoing);
-    return ReadFrame([&stream](std::span<std::byte> bytes) { stream.Read(bytes); });
-  });
+void Worker::CloseTransportHandles() noexcept {
+  if (ios_session_) {
+    if (const int fd = ios_session_->CommandSocket(); fd >= 0) ::shutdown(fd, SHUT_RDWR);
+  }
 }
 
 } // namespace huxerui::pluginkit::detail

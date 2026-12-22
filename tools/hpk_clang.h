@@ -9,10 +9,16 @@ namespace huxerui::pluginkit::detail {
 #define HPK_CLANG_SYMBOLS(X) \
   X(clang_CXXMethod_isConst) \
   X(clang_CXXMethod_isPureVirtual) \
+  X(clang_CXXMethod_isStatic) \
   X(clang_CXXMethod_isVirtual) \
+  X(clang_CXXRecord_isAbstract) \
+  X(clang_EnumDecl_isScoped) \
   X(clang_Cursor_Evaluate) \
   X(clang_Cursor_getArgument) \
   X(clang_Cursor_getNumArguments) \
+  X(clang_Cursor_getNumTemplateArguments) \
+  X(clang_Cursor_getTemplateArgumentKind) \
+  X(clang_Cursor_getTemplateArgumentUnsignedValue) \
   X(clang_Cursor_isBitField) \
   X(clang_Cursor_isInlineNamespace) \
   X(clang_Cursor_isNull) \
@@ -24,6 +30,7 @@ namespace huxerui::pluginkit::detail {
   X(clang_Location_isFromMainFile) \
   X(clang_Location_isInSystemHeader) \
   X(clang_Type_getCXXRefQualifier) \
+  X(clang_Type_getNumTemplateArguments) \
   X(clang_Type_getTemplateArgumentAsType) \
   X(clang_createIndex) \
   X(clang_defaultDiagnosticDisplayOptions) \
@@ -45,6 +52,9 @@ namespace huxerui::pluginkit::detail {
   X(clang_getCursorType) \
   X(clang_getDiagnostic) \
   X(clang_getDiagnosticSeverity) \
+  X(clang_getEnumConstantDeclUnsignedValue) \
+  X(clang_getEnumConstantDeclValue) \
+  X(clang_getEnumDeclIntegerType) \
   X(clang_getFileName) \
   X(clang_getNumDiagnostics) \
   X(clang_getPointeeType) \

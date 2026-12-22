@@ -20,16 +20,19 @@ namespace {
 
 using namespace worker_server;
 
-template<class Read, class Write>
-Task<void> StartTransport(Read read, Write write, Server& server, WindowlessRuntime& runtime, std::thread& transport) {
+Task<void> StartSession(std::filesystem::path module, MuxTransport::ReadFn read, MuxTransport::WriteFn write,
+                        MuxTransport::InterruptFn interrupt, WindowlessRuntime& runtime,
+                        std::unique_ptr<Session>& session, std::thread& waiter) {
   auto tasks = UseApplicationTaskScope();
   try {
-    transport = std::thread([&, read = std::move(read), write = std::move(write), tasks]() mutable {
+    session = std::make_unique<Session>(std::move(module), tasks, std::move(read), std::move(write),
+                                        std::move(interrupt));
+    waiter = std::thread([&session, &runtime, tasks] {
       try {
-        Exchange(read, write, tasks, server);
+        session->Wait();
+        const bool clean = session->CleanShutdown();
+        if (!clean) std::_Exit(0);
         tasks.Post([&runtime] { runtime.RequestShutdown(); });
-      } catch (const Error& error) {
-        std::_Exit(error.Code() == ErrorCode::WorkerExited ? 0 : 1);
       } catch (...) {
         std::_Exit(1);
       }
@@ -40,15 +43,17 @@ Task<void> StartTransport(Read read, Write write, Server& server, WindowlessRunt
   co_return;
 }
 
-template<class Read, class Write>
-void Run(Read read, Write write, Server& server) {
+void Run(std::filesystem::path module, MuxTransport::ReadFn read, MuxTransport::WriteFn write,
+         MuxTransport::InterruptFn interrupt) {
   const Application application(WindowlessRoot, {.show_debug_overlay = false});
   WindowlessRuntime runtime;
-  std::thread transport;
-  runtime.Run(application, StartTransport(std::move(read), std::move(write), server, runtime, transport));
-  if (transport.joinable()) transport.join();
+  std::unique_ptr<Session> session;
+  std::thread waiter;
+  runtime.Run(application, StartSession(std::move(module), std::move(read), std::move(write),
+                                        std::move(interrupt), runtime, session, waiter));
+  if (waiter.joinable()) waiter.join();
+  session.reset();
 }
-
 
 #if defined(__linux__)
 void WatchHost() {
@@ -71,26 +76,20 @@ int wmain(int argc, wchar_t** argv) {
   using namespace huxerui::pluginkit;
   using namespace huxerui::pluginkit::detail;
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-  if (argc != 6) return 1;
+  if (argc != 4) return 1;
   try {
     Handle input(reinterpret_cast<HANDLE>(ParseInteger<std::uintptr_t>(Utf8(argv[1]), "input handle")));
     Handle output(reinterpret_cast<HANDLE>(ParseInteger<std::uintptr_t>(Utf8(argv[2]), "output handle")));
-    Handle view_callback_input(reinterpret_cast<HANDLE>(ParseInteger<std::uintptr_t>(Utf8(argv[3]), "view callback input handle")));
-    Handle view_callback_output(reinterpret_cast<HANDLE>(ParseInteger<std::uintptr_t>(Utf8(argv[4]), "view callback output handle")));
-    ViewCallbackChannel view_callbacks([&](const Frame& frame) {
-      WriteFrame([&](std::span<const std::byte> bytes) {
-        WriteAll(view_callback_output.get(), bytes, ErrorCode::WorkerExited, "Cannot write view callback");
-      }, frame);
-      return ReadFrame([&](std::span<std::byte> bytes) {
-        ReadAll(view_callback_input.get(), bytes, ErrorCode::WorkerExited, "Cannot read view callback reply");
-      });
-    }, [](HANDLE thread) { CancelSynchronousIo(thread); });
-    Server server(argv[5], view_callbacks);
-    Run([&input](std::span<std::byte> bytes) {
-      ReadAll(input.get(), bytes, ErrorCode::WorkerExited, "Cannot read worker frame");
-    }, [&output](std::span<const std::byte> bytes) {
-      WriteAll(output.get(), bytes, ErrorCode::WorkerExited, "Cannot write worker frame");
-    }, server);
+    const HANDLE in_handle = input.get();
+    const HANDLE out_handle = output.get();
+    Run(argv[3],
+        [in_handle](std::span<std::byte> bytes) {
+          ReadAll(in_handle, bytes, ErrorCode::WorkerExited, "Cannot read worker frame");
+        },
+        [out_handle](std::span<const std::byte> bytes) {
+          WriteAll(out_handle, bytes, ErrorCode::WorkerExited, "Cannot write worker frame");
+        },
+        [](std::thread::native_handle_type handle, bool) { CancelSynchronousIo(handle); });
   } catch (const Error& error) {
     return error.Code() == ErrorCode::WorkerExited ? 0 : 1;
   } catch (...) {
@@ -101,8 +100,7 @@ int wmain(int argc, wchar_t** argv) {
 int main(int argc, [[maybe_unused]] char** argv) {
   using namespace huxerui::pluginkit;
   using namespace huxerui::pluginkit::detail;
-  if (::getpid() != ::getpgrp() || ::fcntl(WorkerSocket, F_SETFD, FD_CLOEXEC) < 0 ||
-      ::fcntl(WorkerViewCallbackSocket, F_SETFD, FD_CLOEXEC) < 0) return 1;
+  if (::getpid() != ::getpgrp() || ::fcntl(WorkerSocket, F_SETFD, FD_CLOEXEC) < 0) return 1;
   try {
 #if defined(__APPLE__)
     if (argc != 2) return 1;
@@ -114,15 +112,10 @@ int main(int argc, [[maybe_unused]] char** argv) {
     const auto module = "/proc/self/fd/" + std::to_string(WorkerModule);
     std::thread(WatchHost).detach();
 #endif
-    const SocketStream view_callback_stream(WorkerViewCallbackSocket);
-    ViewCallbackChannel view_callbacks([&](const Frame& frame) {
-      WriteFrame([&](std::span<const std::byte> bytes) { view_callback_stream.Write(bytes); }, frame);
-      return ReadFrame([&](std::span<std::byte> bytes) { view_callback_stream.Read(bytes); });
-    }, [](auto) { ::shutdown(WorkerViewCallbackSocket, SHUT_RDWR); });
-    Server server(module, view_callbacks);
-    const SocketStream stream(WorkerSocket);
-    Run([&stream](std::span<std::byte> bytes) { stream.Read(bytes); },
-        [&stream](std::span<const std::byte> bytes) { stream.Write(bytes); }, server);
+    Run(std::move(module),
+        [](std::span<std::byte> bytes) { SocketStream(WorkerSocket).Read(bytes); },
+        [](std::span<const std::byte> bytes) { SocketStream(WorkerSocket).Write(bytes); },
+        [](std::thread::native_handle_type, bool) { ::shutdown(WorkerSocket, SHUT_RDWR); });
   } catch (...) {
     ::_exit(1);
   }

@@ -1002,12 +1002,14 @@ Task<Json> CheckReceiverLifetime(PluginManager& manager, std::string plugin) {
     const auto queued_task = tasks.Launch(ObserveCall(importer->Import(StringInput("remember"), second), queued));
     co_await Delay(std::chrono::milliseconds(20));
     queued_task.Cancel();
-    try {
-      auto short_call = manager.CreateExtension(Importers, extension, std::chrono::milliseconds(30));
-      (void)co_await short_call->Import(StringInput("remember"), second);
-      throw Error(ErrorCode::PluginFailed, "A queued invocation exceeded its deadline without failing");
-    } catch (const Error& error) {
-      if (error.Code() != ErrorCode::DeadlineExceeded) throw;
+    // A separate ExtensionHandle runs concurrently while the first handle is suspended in a receiver callback.
+    auto concurrent_progress = std::make_shared<PreviewProgress>();
+    {
+      auto other_handle = manager.CreateExtension(Importers, extension, DefaultTimeout);
+      (void)co_await other_handle->Import(StringInput("remember"), concurrent_progress);
+      if (concurrent_progress->rows != 1) {
+        throw Error(ErrorCode::PluginFailed, "A concurrent handle did not execute while another handle was suspended");
+      }
     }
     held->complete->Complete(1);
     co_await WaitFor([running] { return running->done; });
