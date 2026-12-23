@@ -14,12 +14,19 @@ if (NOT EXISTS "${PHOTO_STUDIO_SDK}/photo/image_filter.bindings.h")
     message(FATAL_ERROR "Set PHOTO_STUDIO_SDK to the sdk directory published by the preview build")
 endif()
 include("${PHOTO_STUDIO_SDK}/PluginKit.cmake")
-set(REMOTE_RENDER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../Lib-RemoteRender" CACHE PATH "Lib-RemoteRender checkout")
 if (IOS)
     get_filename_component(kit "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
     huxerui_add_app(photo_studio_warm SOURCES image_filter.cpp platform/ios/Extension/entry.cpp)
     huxerui_use_library(photo_studio_warm TARGET HuxerUI::PluginKit PATH "${kit}")
-    huxerui_use_library(photo_studio_warm TARGET HuxerUI::RemoteRender PATH "${REMOTE_RENDER_SOURCE}")
+    if (TARGET HuxerUI::RemoteRender)
+        huxerui_use_library(photo_studio_warm TARGET HuxerUI::RemoteRender)
+    else ()
+        huxerui_use_library(photo_studio_warm
+            TARGET HuxerUI::RemoteRender
+            URL "https://github.com/HuxerUI/Lib-RemoteRender.git"
+            COMMIT "869a8089d132e19397bc0ea853c4b39603009636"
+        )
+    endif ()
     target_include_directories(photo_studio_warm PRIVATE "${PHOTO_STUDIO_SDK}"
         "${kit}/platform/ios/PluginKit/Sources/PluginKitBridge/include")
     target_compile_definitions(photo_studio_warm PRIVATE PHOTO_TRANSFORM=WarmTone PHOTO_WARM_PANEL)
@@ -35,7 +42,14 @@ if (IOS)
     configure_file(plugin.json.in "${CMAKE_CURRENT_BINARY_DIR}/plugin.json" @ONLY)
     return()
 endif ()
-add_subdirectory("${REMOTE_RENDER_SOURCE}" remote-render)
+if (NOT TARGET HuxerUI::RemoteRender)
+    include(FetchContent)
+    FetchContent_Declare(huxerui_remote_render
+        GIT_REPOSITORY "https://github.com/HuxerUI/Lib-RemoteRender.git"
+        GIT_TAG "869a8089d132e19397bc0ea853c4b39603009636"
+    )
+    FetchContent_MakeAvailable(huxerui_remote_render)
+endif ()
 
 function(add_photo_filter target label description transform)
     set(plugin_id "example.photo.${target}")

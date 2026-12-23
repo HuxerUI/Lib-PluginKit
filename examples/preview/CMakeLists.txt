@@ -36,8 +36,15 @@ huxerui_use_library(example_lib_plugin_kit
     TARGET HuxerUI::PluginKit
     PATH "${kit_root}"
 )
-set(REMOTE_RENDER_SOURCE "${kit_root}/../Lib-RemoteRender" CACHE PATH "Lib-RemoteRender checkout")
-huxerui_use_library(example_lib_plugin_kit TARGET HuxerUI::RemoteRender PATH "${REMOTE_RENDER_SOURCE}")
+if (TARGET HuxerUI::RemoteRender)
+    huxerui_use_library(example_lib_plugin_kit TARGET HuxerUI::RemoteRender)
+else ()
+    huxerui_use_library(example_lib_plugin_kit
+        TARGET HuxerUI::RemoteRender
+        URL "https://github.com/HuxerUI/Lib-RemoteRender.git"
+        COMMIT "869a8089d132e19397bc0ea853c4b39603009636"
+    )
+endif ()
 
 hpk_add_sdk(example_lib_plugin_kit HEADERS sdk OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sdk")
 hpk_use_worker(example_lib_plugin_kit)

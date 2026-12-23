@@ -78,9 +78,8 @@ huxerui_add_library(huxerui_pluginkit
 add_library(HuxerUI::PluginKit ALIAS huxerui_pluginkit)
 
 if (NOT IOS)
-    set(HPK_ARCHIVE_SOURCE_DIR "" CACHE PATH "Local checkout of Lib-Archive for PluginKit")
-    if (HPK_ARCHIVE_SOURCE_DIR)
-        huxerui_use_library(huxerui_pluginkit TARGET HuxerUI::Archive PATH "${HPK_ARCHIVE_SOURCE_DIR}")
+    if (TARGET HuxerUI::Archive)
+        huxerui_use_library(huxerui_pluginkit TARGET HuxerUI::Archive)
     else ()
         huxerui_use_library(huxerui_pluginkit TARGET HuxerUI::Archive
             URL "https://github.com/HuxerUI/Lib-Archive.git"
