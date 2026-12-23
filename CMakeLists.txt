@@ -84,7 +84,7 @@ if (NOT IOS)
     else ()
         huxerui_use_library(huxerui_pluginkit TARGET HuxerUI::Archive
             URL "https://github.com/HuxerUI/Lib-Archive.git"
-            COMMIT "f4ad585eaf20d3b724e382534621ef5b6b4d6501"
+            COMMIT "4029f14a25294cc371d315767297dea4e65cd416"
         )
     endif ()
 endif ()
