@@ -24,7 +24,7 @@ if (IOS)
         huxerui_use_library(photo_studio_warm
             TARGET HuxerUI::RemoteRender
             URL "https://github.com/HuxerUI/Lib-RemoteRender.git"
-            COMMIT "869a8089d132e19397bc0ea853c4b39603009636"
+            COMMIT "d1a50b822d309be3db63b262f4c4e6337ae438de"
         )
     endif ()
     target_include_directories(photo_studio_warm PRIVATE "${PHOTO_STUDIO_SDK}"
@@ -46,7 +46,7 @@ if (NOT TARGET HuxerUI::RemoteRender)
     include(FetchContent)
     FetchContent_Declare(huxerui_remote_render
         GIT_REPOSITORY "https://github.com/HuxerUI/Lib-RemoteRender.git"
-        GIT_TAG "869a8089d132e19397bc0ea853c4b39603009636"
+        GIT_TAG "d1a50b822d309be3db63b262f4c4e6337ae438de"
     )
     FetchContent_MakeAvailable(huxerui_remote_render)
 endif ()

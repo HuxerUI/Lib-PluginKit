@@ -42,7 +42,7 @@ else ()
     huxerui_use_library(example_lib_plugin_kit
         TARGET HuxerUI::RemoteRender
         URL "https://github.com/HuxerUI/Lib-RemoteRender.git"
-        COMMIT "869a8089d132e19397bc0ea853c4b39603009636"
+        COMMIT "d1a50b822d309be3db63b262f4c4e6337ae438de"
     )
 endif ()
 
