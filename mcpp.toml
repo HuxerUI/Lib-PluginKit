@@ -19,7 +19,7 @@ namespace       = "huxerui::pluginkit"
 cpp_modules_gen = false
 
 [dependencies]
-huxerui.huxerui      = "0.9.6"
+huxerui.huxerui      = "0.9.7"
 compat.nlohmann-json = "3.12.0"
 
 [target.'cfg(not(os = "ios"))'.dependencies]
@@ -40,7 +40,7 @@ path = "modules/pluginkit.cppm"
 sources                 = []
 include_dirs            = ["include", "src"]
 private_include_dirs    = ["src"]
-defines                 = ["HPK_SDK_ABI=\"release-0.9.6\""]
+defines                 = ["HPK_SDK_ABI=\"release-0.9.7\""]
 macos_deployment_target = "12.0"
 ios_deployment_target   = "26.0"
 
