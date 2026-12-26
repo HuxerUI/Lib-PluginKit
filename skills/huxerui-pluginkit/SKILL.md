@@ -1,43 +1,31 @@
 ---
 name: huxerui-pluginkit
 description: >-
-  Design, implement, integrate, package, and troubleshoot Lib-PluginKit v1 contracts, host integrations,
-  and in-process or worker-isolated C++20 plugins for HuxerUI applications. Use when declaring HPK_REMOTE
-  interfaces, writing plugins with HPK_EXPORT_PLUGIN, adding headless Subscription<T> engines, remote
-  Views, HostServices, receivers, concurrent or background-thread synchronous calls, SyncWait, or
-  configuring hpk_add_sdk, hpk_add_plugin, hpk gen/pack/bundle, and plugin lifecycle flows.
+  Develop and troubleshoot Lib-PluginKit v1 hosts, extension SDKs and plugins for HuxerUI.
+  Use for PluginManager, HPK_REMOTE, HPK_EXPORT_PLUGIN, host services, receivers, streams,
+  subscriptions, remote Views, plugin manifests, resources, settings, package approval and
+  upgrades, bundled plugins, hpk_add_sdk, hpk_add_plugin, hpk_bundle_plugin or hpk pack/bundle.
 ---
 
-# HuxerUI Lib-PluginKit v1 Development
+# HuxerUI PluginKit v1
 
-Use this skill when authoring plugin SDK contracts, host `PluginManager` integrations, or standalone plugin packages targeting Lib-PluginKit v1 (`InProcess` and `WorkerProcess` across Windows, macOS, Linux, Android, and iOS).
+Identify the consuming project, target platform, PluginKit revision and host SDK first. Follow the project's build system. Check the actual public headers and generated bindings before changing a contract. Examples here use `using namespace huxerui;` and `namespace hpk = pluginkit;`.
 
-## Choose the Right Operation Shape
+## Choose the integration
 
-| Use Case | Recommended Signature | Notes |
-| --- | --- | --- |
-| UI-thread async RPC | `Task<T> Method(Args...)` | Non-blocking, supports `AsyncInputStream`/`AsyncOutputStream`, `Receiver`, `HostService`, cooperative cancel. |
-| Same-handle concurrent calls | `HPK_CONCURRENT` on class or method | Default is concurrent *across* handles, serialized *within* one handle. Works on both `Task` and sync extension methods. |
-| Headless background push (LSP, DAP, ADB, Gradle, agents) | `HPK_CONCURRENT Task<Subscription<T>> Open(...)` | 1-RTT handshake `T` (or `void`); push events from background threads via `ctx.Post` -> `ctx.Launch`; per-scope quota of 4 in-flight callbacks. |
-| Embedded plugin UI | `View MakePanel(...)` (sync by value) | Never return `Task<View>`. Requires `HuxerUI::RemoteRender` on host and plugin. |
-| Background-thread sync C++ API | `T Parse(std::string_view, std::stop_token)` | Call from non-UI threads for queuing, `HPK_CONCURRENT` parallelism, `stop_token` cancel, and sync `HostService` calls. |
-| Calling `Task<T>` from sync C++ thread | `plugins.SyncWait(task, stop)` or `SyncWait(scope, task, stop)` | Blocks a non-UI thread safely; fails fast with `ReentrantCall` if called on the HuxerUI application thread. |
-| Host -> Plugin event callback | `std::shared_ptr<Receiver>` param | Receiver interface must be `HPK_REMOTE` in a **separate header** with `Task` methods taking value params only. |
-| Plugin -> Host global capability | `GetService<Service>()->Method(...)` | Must be registered with `ProvideService<S>()` and explicitly granted in `InstallOptions::services`. |
+| Task | Start here |
+| --- | --- |
+| Design a point, service or callback, select a signature, or fix generation errors | [Contracts and wire types](references/contracts-and-types.md) |
+| Register points and services, approve or synchronize packages, render details and settings, upgrade or remove a plugin | [Host and packages](references/host-and-packages.md) |
+| Implement plugin calls, manage Views and subscriptions, diagnose cancellation, reentry or shutdown | [Runtime and threading](references/runtime-and-threading.md) |
+| Publish an SDK, build standalone or bundled plugins, ship multiple ABIs, set up Android or iOS, diagnose build and load errors | [Build, packaging and troubleshooting](references/build-pack-troubleshoot.md) |
 
-## Non-Negotiable Rules & Common Pitfalls
+## Make these decisions first
 
-1. **Separate headers for receivers**: A callback interface passed as `std::shared_ptr<R>` **must** live in its own SDK header, not the same header as the extension interface, and all its methods must return `Task<>` taking value types only.
-2. **Value semantics on `Task` methods**: Never pass `const T&`, `std::string_view`, or `std::span<const std::byte>` to a `Task<>` method (C++20 lazy coroutines suspend past caller stack frames). Those borrowed types are valid on **synchronous** and `View` methods only.
-3. **Never push directly from raw plugin threads**: Inside a `Subscription`, raw `std::thread`/`std::jthread` code must marshal via `ctx.Post([...] { (void)ctx.Launch(...); })` before calling receivers, streams, or `GetService<T>()`. Calling `client->OnEvent()` directly on a raw thread fails with `ReceiverClosed`/`Closed`.
-4. **Never block the HuxerUI application thread on callbacks or `SyncWait`**: On the UI thread, sync worker calls return `CallbackUnavailable` for `HostService` and `Busy` on handle contention; `SyncWait` throws `ReentrantCall`. Always use `Task<>` on the UI thread, and use sync calls or `SyncWait` from background threads.
-5. **Respect cooperative cancellation**: Long-running plugin work should check `co_await GetInvocationStopToken()`, accept `std::stop_token` (sync), or run inside `RunInvocationWorker()` / `ctx.RunWorker()`. Cooperative unwind within 5s keeps the worker process (and in-memory caches) alive; ignoring cancellation past 5s aborts the worker.
-6. **Close every output stream on success**: Every `OutputStream` / `AsyncOutputStream` parameter must be closed with `Close()` / `CloseAsync()` before returning, or PluginKit fails the call with `ErrorCode::Io`.
-7. **Match manifest factory order to `HPK_EXPORT_PLUGIN`**: For each extension point, the order of entries in `plugin.json` must match the order of `BindExtension<Interface, Impl>(Point)` calls in `HPK_EXPORT_PLUGIN(...)`.
-8. **macOS signing & LLVM toolchain**: On macOS, run `codesign --force --sign - plugin.dylib` *before* `InspectPackage()` so the approval digest matches the signed binary. Set `HPK_LLVM_ROOT` (LLVM 18+ with `clang` and `libclang`) when running `hpk gen` or `hpk abi` because Apple Clang lacks `clang-c/Index.h`.
+- **Execution.** An unmarked C++ interface with a shared `Contract<T>::Info` is in-process only. Use `HPK_REMOTE` on the interface for worker or mixed execution. Generated bindings keep in-process calls in C++ and use IPC for workers. Hosts call both through `handle->Method(...)`. iOS only supports worker execution via system app extensions.
+- **Distribution.** Desktop apps can stage plugins beside the app with `hpk_bundle_plugin` and synchronize them at startup. For user installation, inspect a directory or a ZIP built with `hpk bundle`. On iOS choose an enabled system extension. Keep the package source separate from the choice of execution mode.
+- **Lifetime.** Use a method for one operation, a `View` for mounted UI, or `Task<Subscription<T>>` for a continuing headless session. Use `Task` for calls that would block the application thread. A host passes a receiver as `std::shared_ptr<R>` for callbacks. Grant reusable host services separately. Both require an active managed scope for remote calls.
 
-## Read by Task
+## Verify the change
 
-- **Declaring contracts, modern C++20 wire types, structs, `WireCodec<T>`, streams, receivers, host services**: [references/contracts-and-types.md](references/contracts-and-types.md)
-- **Threading model, `HPK_CONCURRENT`, background sync calls, `SyncWait`, `Subscription<T>` lifecycle, cancellation, `InProcess` vs `WorkerProcess`**: [references/runtime-and-threading.md](references/runtime-and-threading.md)
-- **CMake integration (`hpk_add_sdk`, `hpk_add_plugin`, `hpk_use_worker`), manifests, `hpk pack`/`bundle`, Android/iOS, and `ErrorCode` troubleshooting**: [references/build-pack-troubleshoot.md](references/build-pack-troubleshoot.md)
+Exercise the paths the change affects. For a contract change, regenerate the SDK, rebuild both ends and check each supported execution mode. For lifecycle changes, reuse the profile across launches and verify activation, teardown and persisted state. In a PluginKit checkout, use `examples/csv_import` for command-driven regressions and `examples/preview` with `examples/photo_filters` for mounted Views. Report separately what was built and what actually ran.

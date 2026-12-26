@@ -1,91 +1,75 @@
-# Runtime, Threading, Subscriptions & Cancellation Reference
+# Runtime, threading and cancellation
 
-## Threading Model Matrix
+## Package and instance lifetime
 
-`PluginManager` captures the owning HuxerUI application thread at construction (`TaskScope callbacks`). Runtime behavior adapts cleanly to the calling thread in both `InProcess` and `WorkerProcess`:
+The loader validates the entire factory table against registered points before `OnActivate`. Each activation shares one `PluginContext` across all points and instances. A factory can construct an implementation with `const PluginContext&` or use a default constructor. Use `Info()` for identity, `BundleDirectory()` for the read-only installation, `DataDirectory()` for writable data, `Resources()` for package assets and `Settings()` for effective values.
 
-| Call Kind | Calling Thread | Behavior (`WorkerProcess` & `InProcess`) |
-| --- | --- | --- |
-| `Task<T>` method | Host App (UI) thread | Non-blocking `co_await`. Cross-handle concurrent; same-handle serialized unless `HPK_CONCURRENT`. Supports receivers, async streams, and `Task` `HostService` calls. |
-| `plugins.SyncWait(task, stop)` | **Background C++ thread** | Posts & launches `task` on the Host App `TaskScope`, blocks background thread, cancels cooperatively on `stop`. |
-| `plugins.SyncWait(task, stop)` | Host App (UI) thread | **Fails fast with `ErrorCode::ReentrantCall`** to prevent deadlock. |
-| Sync method (ordinary) | Host App (UI) thread | Runs inline; throws `Busy` if handle is occupied; worker `HostService` calls throw `CallbackUnavailable`. |
-| Sync method (ordinary) | **Background C++ thread** | Queues cleanly behind active handle calls; `InProcess` marshals to Host App thread; allows sync `HostService` calls in both modes. |
-| Sync method (`HPK_CONCURRENT` or `std::stop_token`) | **Background C++ thread** | Runs **truly in parallel** across threads (`WorkerProcess`: Worker thread pool via `RunPluginWorker`; `InProcess`: directly on calling background thread after acquiring handle gate); allows sync `HostService` calls (automatically marshaled to Host App thread) and microsecond cooperative `stop_token` cancellation. |
+Keep references within that activation. Make data migration in `OnActivate` repeatable. An enabled user upgrade can activate a candidate and construct every factory on copied data before commit. Keep constructors free of externally visible side effects. Start long-lived work explicitly. On orderly teardown the instances are destroyed before `OnDeactivate`. A crash or forced termination can skip teardown. See [host lifecycle](host-and-packages.md) for the different rules for bundled sync and staged upgrades.
 
-> Host service implementations (both `Task` and sync) and receiver callbacks **always** run on the host application thread inside `CallbackScope`. They may inspect snapshots (`ListPlugins()`, `ListExtensions()`, `GetSettings()`), but must never reenter PluginKit mutations or extension calls directly (throws `ReentrantCall`).
+## Choose how to call
 
-## Headless `Subscription<T>` Pattern
+These scheduling rules apply to managed bindings. An unmarked in-process interface follows ordinary C++ calling, ownership and synchronization rules.
 
-Use `Task<Subscription<T>>` (or `Task<Subscription<>>` for `void`) when a headless plugin needs to push asynchronous events or call authorized `HostService`s outside any active host RPC.
+| Caller and operation | Behavior |
+| --- | --- |
+| Application thread, `Task<T>` | Await the result. Keep both the handle and application scope alive. Move owning arguments into the call. |
+| Application thread, synchronous | The caller waits. A conflicting call on that handle reports `Busy`. A worker cannot synchronously call back into the blocked host for a service. |
+| Background C++ thread, synchronous | The caller can queue behind conflicting calls. Ordinary in-process calls marshal to the application thread. Concurrent or stop-aware operations can run on background threads. Synchronous host services run on the host application thread. |
+| Background C++ thread, `Task<T>` | Use `plugins.SyncWait(task, stop)` or `hpk::SyncWait(app_scope, task, stop)`. Both reject application-thread waits with `ReentrantCall`. Avoid joining a waiting thread from the application thread. |
 
-### Plugin Side
+Distinct handles can progress concurrently. One handle serializes calls by default. Use `HPK_CONCURRENT` only where the implementation safely supports overlap. A `std::stop_token` enables cooperative cancellation independently of that choice. Protect shared state across handles, including package globals.
+
+## Calls back to the host
+
+- **Host service.** The host registers an implementation and grants its contract ID to the package. `hpk::GetService<S>()` is synchronous. Each method resolves the current managed scope and checks its grant. Saving the handle does not extend that scope. Hooks, constructors and independent timers have no service scope.
+- **Receiver.** The host passes an object as `std::shared_ptr<R>`. The plugin invokes its Task methods, for example `if (progress) co_await progress->OnRows(rows, bytes);`. The object grants access for that operation or retained scope. No service registration is needed.
+- **Task methods.** Await service and receiver calls within the invocation, an awaited child task, a mounted View's `UseTaskScope()` or a subscription's managed coroutine. A raw thread has no such scope.
+- **Synchronous services.** Call only inside synchronous managed extension calls. In worker mode the host must initiate the call off its application thread, otherwise the callback reports `CallbackUnavailable`.
+- **Reentry.** Service and receiver handlers run on the host application scope. They may inspect `ListPlugins()`, `ListExtensions()` and `GetSettings()`. Schedule mutations or another managed extension call after returning to avoid `ReentrantCall`. A successful host-side write persists even if the outer call fails.
+
+## Streams and cancellation
+
+Move HuxerUI streams into the call. In-process operations use the original endpoints directly. Worker streams proxy reads and writes in chunks up to 1 MiB. Complete one operation per stream before starting another. Synchronous worker stream callbacks use a host I/O thread and must make progress independently of the blocked application thread. Async callbacks run on the host application scope.
+
+Check every I/O result and close every output with `Close()` or `co_await CloseAsync()` before reporting success. Stage files on the host and publish only after successful completion and close. Access ends at invocation completion or retained-scope closure. Cancellation and worker exit revoke outstanding grants.
+
+The default managed call deadline is five seconds, including startup and queue time. Set the call budget when creating handles. A queued timeout leaves active work alone.
+
+- Inspect `co_await hpk::GetInvocationStopToken()` in a Task. Run blocking work through `hpk::RunInvocationWorker` so teardown tracks its lifetime. For synchronous methods accept a `std::stop_token` by value and poll it.
+- Cancellation requests cooperative stop. Responsiveness depends on the work checking its token. A worker that unwinds within the five-second cancellation grace period can stay alive. Ignoring cancellation beyond that period retires the worker. In-process code must cooperate to finish teardown.
+- An unexpected exit fails pending calls with `WorkerExited`. Release stale handles, inspect diagnostics and acquire a new handle for recovery. Retry side effects only if safe. Android packages sharing a worker process can fail together.
+
+## Mounted UI
+
+Return `View` synchronously by value. Mount it in a bounded host layout and retain the extension handle until unmount. An unmarked in-process View uses the host runtime directly. A worker View opens a separate RemoteRender connection on mount. Its streams, receivers and services use the package's multiplexed PluginKit channel. Launch asynchronous work with `UseTaskScope()` inside the mounted View. Unmounting cancels composition work and revokes grants. Remove the View before disabling or replacing its package.
+
+## Headless subscriptions
+
+Return `Task<hpk::Subscription<T>>` for a continuing session with a handshake value or `Task<hpk::Subscription<>>` without one. Use `Start` for one managed runner. In this example `NextEvent` is a plugin function that waits for a notification or stop and returns an optional event.
+
 ```cpp
-Task<Subscription<HandshakeInfo>> MyEngine::Subscribe(
-    std::string root, std::shared_ptr<MyClient> client, AsyncInputStream cfg) {
-  auto initial = co_await ReadAll(cfg); // Streams & HostServices work during open
-  HandshakeInfo info{"my-engine", std::move(root)};
-
-  co_return Subscription<HandshakeInfo>::Create(
-      std::move(info), [this, client = std::move(client)](SubscriptionContext ctx) -> std::function<void()> {
-        // 1. Optional managed coroutine under subscription scope:
-        (void)ctx.Launch([ctx, client]() -> Task<void> {
-          auto ws = co_await GetService<MyWorkspace>()->WorkspaceRoot();
-          if (client) co_await client->OnReady(ws);
-          // Blocking work tied to subscription stop token and teardown drain:
-          co_await ctx.RunWorker([](std::stop_token stop) {
-            while (!stop.stop_requested()) PollBlocking(stop);
-          });
-        });
-
-        // 2. Native background thread: MUST use ctx.Post -> ctx.Launch!
-        auto bg = std::make_shared<std::jthread>([ctx, client](std::stop_token) {
-          while (!ctx.StopToken().stop_requested()) {
-            auto ev = NextDiagnostic(ctx.StopToken());
-            ctx.Post([ctx, client, ev = std::move(ev)]() mutable {
-              if (!client || ctx.StopToken().stop_requested()) return;
-              try {
-                (void)ctx.Launch([client, ev = std::move(ev)]() -> Task<void> {
-                  co_await client->OnDiagnostics(std::move(ev));
-                });
-              } catch (...) {
-              }
-            });
-          }
-        });
-
-        // 3. Teardown hook: runs on plugin App thread when closed by host or ctx.End().
-        return [bg] {
-          bg->request_stop();
-          if (bg->joinable()) bg->join();
-        };
+Task<hpk::Subscription<>> Engine::Watch(std::shared_ptr<Client> client) {
+  co_return hpk::Subscription<>::Start(
+      [client = std::move(client)](hpk::SubscriptionContext ctx) -> Task<void> {
+        while (!ctx.StopToken().stop_requested()) {
+          auto event = co_await ctx.RunWorker(NextEvent);
+          if (!event || ctx.StopToken().stop_requested()) break;
+          if (client) co_await client->OnEvent(std::move(*event));
+        }
+        ctx.End();
       });
 }
 ```
 
-Key `SubscriptionContext` guarantees:
-- **Copyable & thread-safe**: `StopToken()`, `Post()`, and `End(std::optional<Error>)` are safe from any thread.
-- **Capture-safe `ctx.Launch(Factory&&)`**: Moves the lambda into the outer coroutine frame so lambda captures stay alive until the `Task<void>` finishes.
-- **Per-scope backpressure (`HPK_MAX_SCOPE_CALLBACKS = 4`)**: Exceeding 4 concurrent in-flight callbacks on one scope immediately throws `ErrorCode::Busy` without starving sibling subscriptions, mounted views, or RPCs. Coalesce/debounce noisy events on the plugin side.
-- **Voluntary completion**: Call `ctx.End()` (clean) or `ctx.End(Error(...))` (failure) from any thread; the host receives it via `sub.OnClosed(std::optional<Error>)`.
-- **Clean drain**: Dropping `Subscription`, calling `co_await sub.CloseAsync()`, dropping `ExtensionHandle`, calling `SetEnabled(false)`, or `Shutdown()` revokes grants immediately, triggers `StopToken()`, cancels launched tasks, invokes the teardown hook, and waits for `ctx.RunWorker()` leases before destroying the instance.
+Use `Create` when setup must register a listener and return a teardown hook. For an external thread, copy the context and post owned event data with `ctx.Post(...)`. In that callback, check `ctx.StopToken()` and call `ctx.Launch(...)` to start a managed coroutine. Limit concurrent reverse callbacks to four per retained scope. Coalesce bursts when needed. Unregister listeners and stop external threads in the hook without waiting for application-thread work. `ctx.RunWorker` leases drain before instance destruction.
 
-## Cooperative Cancellation & Worker Retention
+The host retains both the extension handle and the move-only subscription. For a typed handshake read `sub.Value()`. Register a callback for plugin-side `ctx.End()` or `ctx.End(error)`.
 
-- **Async `Task` plugin code**:
-  - Check `auto stop = co_await GetInvocationStopToken();` at safe points.
-  - Wrap blocking CPU/I/O work in `co_await RunInvocationWorker([](std::stop_token stop) { ... });` — tracks a background lease so the instance is never destroyed while the job is still exiting.
-- **Sync plugin code**:
-  - Declare a `std::stop_token stop` parameter on the synchronous extension method and poll `stop.stop_requested()`.
-- **Worker grace period**: When the host cancels a `TaskHandle` or triggers a sync `std::stop_token` (or a deadline expires), PluginKit revokes invocation grants immediately, sends a high-priority `Cancel` frame, throws `Cancelled` / `DeadlineExceeded` to the host caller right away, and grants the worker **5 seconds** to unwind.
-  - Cooperative unwind within 5s -> **worker PID stays alive** (preserves warm indexes/caches).
-  - Unresponsive past 5s -> worker process group is terminated (`Worker::Abort`) and `PluginEventKind::Stopped` is emitted; subsequent handles cleanly spawn a fresh worker.
+```cpp
+auto sub = co_await engine->Watch(client);
+sub.OnClosed([](std::optional<hpk::Error> error) {
+  if (error) std::clog << error->what() << '\n';
+});
+```
 
-## `InProcess` vs `WorkerProcess` Parity & Lifecycle Differences
-
-- **Activation & teardown**: `OnActivate(const PluginContext&)` runs once per package generation after full factory/contract validation; instances are destroyed before `OnDeactivate(const PluginContext&)`.
-- **Upgrades**:
-  - `WorkerProcess`: `UpgradePackage()` stops the old worker, validates all factories in a fresh candidate worker (on a copy of plugin data), and returns `UpgradeStatus::Applied` live.
-  - `InProcess`: stages replacement and returns `UpgradeStatus::RestartRequired`; applied on next launch by `ApplyPendingChanges()`.
-- **Validation probes**: During `UpgradePackage`, `ValidateFactories` creates and immediately destroys one instance of every factory. **Never start background threads, subscriptions, or side effects in an extension constructor**—start them only inside explicit methods (`Subscribe`, `Open`, etc.).
-- **Shutdown**: Always `co_await plugins.Shutdown()` before tearing down the HuxerUI application `TaskScope`.
+Await `sub.CloseAsync()` when teardown must finish before continuing. Dropping the subscription initiates closure. Releasing the extension, disabling the package or shutting down also closes the scope and cancels managed tasks.
