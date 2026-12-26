@@ -258,9 +258,9 @@ typedef struct hpk_plugin_v1 {
   /// Read-only factory table owned by the library.
   const hpk_extension_v1* extensions;
 
-  /// @brief Identifies the active HuxerUI application seen by the plugin on this thread.
-  /// @return Borrowed opaque application address or null when no application is active. The host compares
-  /// this value with its own application address before making in-process calls.
+  /// @brief Identifies the active HuxerUI Runtime seen by the plugin on this thread.
+  /// @return Borrowed opaque Runtime address or null outside a live application context. The host compares
+  /// this value with its own Runtime address before making in-process calls.
   const void* (HPK_CALL *runtime_identity)(void);
 
   /// @brief Initializes one plugin activation before creating any instances.

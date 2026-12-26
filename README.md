@@ -227,6 +227,22 @@ Use `HPK_EXPORT_PLUGIN(OnActivate, OnDeactivate, ...)` with hooks of signature `
 
 The [standalone CSV plugin](examples/csv_import/plugin/CMakeLists.txt) publishes several factories and packages compiled HuxerUI resources.
 
+### Ship a plugin with a desktop app
+
+Use a checkout that includes `hpk_bundle_plugin()` for this workflow. After `hpk_add_sdk(viewer HEADERS sdk)` and before `huxerui_configure_project_app(viewer)`, add the plugin to the same build.
+
+```cmake
+add_library(ascii_formatter SHARED plugins/ascii_formatter.cpp)
+hpk_add_plugin(ascii_formatter SDK_TARGET viewer MANIFEST plugins/plugin.json.in)
+hpk_bundle_plugin(viewer TARGET ascii_formatter)
+```
+
+`SDK_TARGET` selects the SDK producer in place of a published `SDK` path. The plugin depends on `viewer-plugin-sdk`. Its manifest gets the generated ABI stamp at build time. Keep the manifest ID fixed at configure time. To ship an existing package directory, use `hpk_bundle_plugin(viewer PACKAGE path/to/package)` instead of creating the library target.
+
+The build stages each ID under `plugins/` beside the executable on Windows and Linux or under `Contents/PlugIns/` for a macOS app. `OUTPUT_DIRECTORY` overrides the build-tree plugin root for a custom layout or a test. With `HUXERUI_PACKAGE`, HuxerUI installs the manifest, native module and optional resources in the application layout. A macOS staging build ad-hoc signs a module that lacks a valid signature. Apply the app's distribution signing policy for release builds.
+
+At startup, [synchronize the shipped packages](#synchronize-bundled-plugins) with the writable profile. The build leaves their execution modes and service grants to the host.
+
 ### Bundle several targets
 
 Collect the directories produced by `hpk pack` or bundles for the same plugin ID and release, including artifacts from other build machines. Pass individual package directories, parent directories containing packages, and bundle files in any combination.
@@ -384,7 +400,7 @@ Construct `PluginManager` with `RuntimeDesc::Android()` to enable the Android ba
 
 The library declares four private Services with separate process names. Processes start on demand. Each package is assigned to the least-loaded slot and stays there for the activation. Several packages can share a process, with independent PluginContexts, resources, settings, grants, and data directories. The slot count limits worker processes only. Normal package shutdown closes its channel; the process exits when the last channel retires. Process crashes, protocol failures, and unresponsive calls terminate every activation sharing that process. All affected packages report `WorkerExited`; the host remains alive. Binder death does not provide a portable exit code or signal, so those diagnostic fields can be absent on Android.
 
-Cancellation revokes the call's grants and delivers a cooperative `std::stop_token` to the plugin; if the plugin unwinds within the five-second grace period, the shared Android worker process stays alive without disturbing sibling packages. An unresponsive call that exceeds the grace period terminates that worker process. A package upgrade drains that package and loads its new version from a separate installed path; other packages can retain the worker. In-process upgrades still require a host process restart. Uninstall retains data unless the host explicitly requests deletion.
+Cancellation revokes the call's grants and delivers a cooperative `std::stop_token` to the plugin. If the plugin unwinds within the five-second grace period, the shared Android worker process stays alive without disturbing sibling packages. An unresponsive call that exceeds the grace period terminates that worker process. A package upgrade drains that package and loads its new version from a separate installed path. Other packages can retain the worker. Replacing an already loaded in-process module requires a host process restart. Uninstall retains data unless the host explicitly requests deletion.
 
 The app owns source selection and imports provider-backed files or directories to a local path. PluginKit reads the ZIP bundle and extracts the applicable target. Inspect the package, obtain approval for the snapshot and services, then await `InstallPackage()`. The installed host APK does not need to contain plugin code. HuxerUI resource directories and settings use the same APIs as desktop packages.
 
@@ -404,7 +420,7 @@ The Swift bridge opens an XPC session and hands off a single connected socket fo
 
 ## Install and call from the host
 
-Create one `PluginManager` per writable profile on the owning HuxerUI application thread. Supply `RuntimeDesc::Executable(worker_executable)` on desktop, `RuntimeDesc::Android()` on Android, or `RuntimeDesc::IOS()` on iOS. Use `std::nullopt` for in-process-only desktop or Android hosts. Register the extension points, host services, and any package verifier on each startup, then await `ApplyPendingChanges()` before using installed plugins. Each result reports any error applying a staged upgrade.
+Create one `PluginManager` per writable profile on the owning HuxerUI application thread. Supply `RuntimeDesc::Executable(worker_executable)` on desktop, `RuntimeDesc::Android()` on Android, or `RuntimeDesc::IOS()` on iOS. Use `std::nullopt` for in-process-only desktop or Android hosts. On each startup, register the extension points, host services and any package verifier. [Synchronize bundled plugins](#synchronize-bundled-plugins) if the host ships them, then await `ApplyPendingChanges()` before creating extensions. Each result reports any error applying a staged upgrade.
 
 ```cpp
 #include "text_formatter.host.h"
@@ -452,6 +468,33 @@ if (inspected.approval) {
 ```
 
 A directory approval binds the payload digest. A bundle approval also binds the SHA-256 of the final ZIP bytes. Source changes require another inspection and approval. The profile installs the selected payload with its resources and uses the payload digest for later lifecycle operations.
+
+### Synchronize bundled plugins
+
+Call this after registering points, services and a verifier, before applying pending upgrades or creating handles. Pass the [staged plugin root](#ship-a-plugin-with-a-desktop-app) from the application installation. Use a directory whose contents the host trusts to execute with the selected privileges. Keep user downloads separate.
+
+```cpp
+Task<void> SyncBuiltins(hpk::PluginManager& plugins, File root) {
+  hpk::BundledOptions options;
+  options.modes = {hpk::ExecutionMode::InProcess, hpk::ExecutionMode::WorkerProcess};
+  for (const auto& item : co_await plugins.SyncBundledPackages(root, options)) {
+    if (item.error) std::cerr << item.plugin_id << " " << item.message << '\n';
+    if (item.status == hpk::BundledStatus::RestartRequired) {
+      std::clog << item.plugin_id << " needs a fresh host process\n";
+    }
+  }
+}
+```
+
+The default policy allows only worker execution. The example also approves in-process execution and prefers it when the package, host and ABI agree. Selection happens before loading code. Activation failures never trigger fallback. Directory sync considers immediate `<id>/plugin.json` packages in ID order. It runs the configured verifier, reports failures per package, and grants no host services. Directory enumeration failure aborts the scan.
+
+For a ZIP, a custom layout, or specific grants, inspect the source and call `co_await plugins.SyncBundledPackage(source, approval, options)` with the returned `PackageApproval` and a complete `InstallOptions`. Choose one synchronization policy per ID. A later directory sync replaces any explicit grants with an empty list.
+
+Both paths install private snapshots and preserve enablement, the data directory and compatible settings across digest changes, including same-version rebuilds. Synchronization commits before lazy activation. It never probes factories or runs data migrations. A failure on first activation leaves the new snapshot selected. Synchronize again on the next launch for `RestartRequired`. A live worker or outstanding handles can produce `Busy`.
+
+Use `PluginInfo::origin` to hide uninstall controls for `PluginOrigin::Bundled`. Ordinary install, upgrade and uninstall reject a host-managed ID with `BundledPlugin`. Sync rejects an existing user installation with `AlreadyInstalled`, including entries in older profiles without an origin field. Omission from a scan preserves the installation. To retire a shipped ID, remove it from the distribution and call `RemoveBundledPackage(id, digest)` to keep its data and overrides. A later sync that includes the same ID can reinstall it.
+
+In a windowless test, run the same code on the active `testing::UiTest` application scope. Both sides must share the same live HuxerUI Runtime and C++ ABI. See the [CSV UiTest](examples/csv_import/bundled_test.cpp).
 
 ### Verify package trust
 
@@ -649,7 +692,7 @@ The plugin reads effective values with `PluginContext::Settings()`, including de
 | Operation | Behavior |
 | --- | --- |
 | `SetEnabled(id, enabled)` | Persists enablement for the whole package. Disabling closes existing handles and retires the active generation. |
-| `UpgradePackage(source, approval)` | Approves a different release of the same plugin ID. Pass the installed digest, the replacement's `PackageApproval`, and the full service grant list. Worker upgrades can apply in the current session. In-process upgrades return `RestartRequired` and are applied by `ApplyPendingChanges()` in a new host process. |
+| `UpgradePackage(source, approval)` | Pass the installed digest, the replacement's `PackageApproval`, and the full service grant list. Local package upgrades accept a different digest at the same version. Worker and unloaded in-process plugins can update immediately. Replacing a module already selected in this process returns `RestartRequired`. Call `ApplyPendingChanges()` in a new host process. |
 | `UninstallPackage(id, digest)` | Removes the catalog entry, grants, and package. The default keeps data and saved settings for a later installation. Pass `PluginDataPolicy::Delete` to delete them. `CleanupPending` means the profile committed and a later opening will retry file cleanup. |
 
 For a restart upgrade, PluginKit retains the approved ZIP until the new host process can apply the current verifier policy to it. An enabled upgrade validates the new activation and all factories on a copy of plugin data. Perform any plugin data migration in `OnActivate` and make it safe to run on later activations. The commit selects the package, grants, data, and settings together. If validation fails or is interrupted, the profile reopens the previous committed release. An in-process validation failure after mapping the candidate can require another host restart to load that release. After a successful upgrade, refresh candidates and create new handles.

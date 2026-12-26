@@ -192,8 +192,9 @@ inline const hpk_plugin_v1& LoadInProcessModule(const std::filesystem::path& pat
 
 inline void* ActivatePlugin(const hpk_plugin_v1& binding, const PluginStartup& startup, std::uint32_t mode) {
 #if defined(__ANDROID__)
-  if (!binding.cpp_abi || std::string_view(binding.cpp_abi) != CppAbi || !binding.runtime_identity ||
-      binding.runtime_identity() != RuntimeIdentity()) {
+  const auto* runtime = RuntimeIdentity();
+  if (!runtime || !binding.cpp_abi || std::string_view(binding.cpp_abi) != CppAbi || !binding.runtime_identity ||
+      binding.runtime_identity() != runtime) {
     throw Error(ErrorCode::ContractMismatch, "Android plugin must use the APK's shared runtime");
   }
 #endif

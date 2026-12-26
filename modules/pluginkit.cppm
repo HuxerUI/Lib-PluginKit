@@ -1,8 +1,7 @@
 // Hand-maintained module interface (`cpp_modules_gen = false`).
 //
-// Excludes `<huxerui/pluginkit/detail/remote_view.h>` (which pulls optional
-// `<huxerui/remote_render_local.h>` from HuxerUI::RemoteRender) and guards the
-// iOS-only `SystemExtensionCandidate` export behind `#if HPK_PLATFORM_IOS`.
+// Excludes `<huxerui/pluginkit/detail/remote_view.h>`, which depends on the optional
+// HuxerUI::RemoteRender library. Platform-specific exports follow the public header.
 
 module;
 
@@ -25,6 +24,11 @@ export import huxerui.pluginkit.macros;
 
 export namespace huxerui::pluginkit {
     using huxerui::pluginkit::BindExtension;
+#if !HPK_PLATFORM_IOS
+    using huxerui::pluginkit::BundledOptions;
+    using huxerui::pluginkit::BundledResult;
+    using huxerui::pluginkit::BundledStatus;
+#endif
     using huxerui::pluginkit::Contract;
     using huxerui::pluginkit::ContractInfo;
     using huxerui::pluginkit::DefaultTimeout;
@@ -58,6 +62,7 @@ export namespace huxerui::pluginkit {
     using huxerui::pluginkit::PluginIdentity;
     using huxerui::pluginkit::PluginInfo;
     using huxerui::pluginkit::PluginManager;
+    using huxerui::pluginkit::PluginOrigin;
     using huxerui::pluginkit::PluginRuntimeState;
     using huxerui::pluginkit::PluginStopReason;
     using huxerui::pluginkit::RunInvocationWorker;

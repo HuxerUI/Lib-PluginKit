@@ -11,6 +11,18 @@ cmake -S examples/csv_import/plugin -B build/csv-plugin -G Ninja -DCMAKE_BUILD_T
 cmake --build build/csv-plugin
 ```
 
+## Build and test the bundled desktop plugin
+
+With a shared SDK that includes the testing component, build the host and plugin together from the repository root.
+
+```sh
+cmake -S examples/preview -B build/csv-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DHPK_TEST_BUNDLED=ON
+cmake --build build/csv-host
+ctest --test-dir build/csv-host --output-on-failure
+```
+
+The preview stages `example.csv` in the app's plugin directory. The UiTest opens a writable profile, synchronizes the staged directory and calls the importers in-process. It keeps another application declaration alive while exercising a synchronous method and a Task. Enable `CSV_IMPORT_TEST_FIXTURES` in the same build to also run the desktop verifier against the packages under `build/csv-host/packages`.
+
 ## Install and call the plugin
 
 Run the preview executable with a profile directory followed by a command. Each command returns one JSON reply. Use a new profile for this example. The `install` command approves `worker_process` execution and the example's `status` host service.

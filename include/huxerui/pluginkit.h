@@ -5,7 +5,7 @@
 ///
 /// Link HuxerUI::PluginKit and include the generated host header for each HPK_REMOTE interface.
 /// Supply a RuntimeDesc to enable the platform worker backend. In-process packages
-/// use the same C++ SDK and active HuxerUI application as the host.
+/// use the same C++ SDK and active HuxerUI Runtime as the host.
 
 #include <huxerui/pluginkit/detail/extension.h>
 #include <huxerui/pluginkit/detail/platform.h>
@@ -28,7 +28,7 @@ namespace huxerui::pluginkit {
 
 /// @brief Describes the runtime for packages approved for worker execution.
 ///
-/// PluginManager starts workers on demand. A package's execution mode is selected at installation.
+/// PluginManager starts workers on demand. The host selects a mode at installation or bundled sync.
 class RuntimeDesc {
 public:
 #if HPK_PLATFORM_IOS
@@ -89,9 +89,10 @@ struct PackageApproval {
   friend bool operator==(const PackageApproval&, const PackageApproval&) = default;
 };
 
-/// @brief Host approval for the exact installed package snapshot.
+/// @brief Execution mode and service grants for an approved package.
 ///
-/// InstallPackage() persists the execution mode and service grants together with the approved digest.
+/// InstallPackage() and SyncBundledPackage() persist these options with the approved digest.
+/// A single-package sync replaces the entire previous approval, including the service list.
 struct InstallOptions {
 #if !HPK_PLATFORM_IOS
   /// Approved execution mode, which must be declared by the package. Defaults to WorkerProcess.
@@ -102,7 +103,7 @@ struct InstallOptions {
   std::vector<std::string> services;
 };
 
-/// @brief Host approval to replace the installed snapshot with a specific local package.
+/// @brief Host approval to replace the installed snapshot with a specific inspected release.
 struct UpgradeApproval {
   /// Digest of the installed snapshot shown to the user.
   std::string expected_digest;
@@ -114,7 +115,7 @@ struct UpgradeApproval {
 
 /// @brief Whether an approved package upgrade has taken effect.
 enum class UpgradeStatus {
-  /// The replacement is committed in this host process.
+  /// The approved snapshot and grants are current, including a repeat approval of the same local package.
   Applied,
   /// The replacement is staged for ApplyPendingChanges() in a new host process.
   RestartRequired,
@@ -147,6 +148,38 @@ enum class UninstallStatus {
   /// Files remain in use or could not be removed. Opening the profile again retries cleanup.
   CleanupPending,
 };
+
+#if !HPK_PLATFORM_IOS
+/// @brief Execution policy for a trusted directory of host-distributed plugin packages.
+/// @see PluginManager::SyncBundledPackages()
+struct BundledOptions {
+  /// One or two distinct modes in preference order. Defaults to WorkerProcess only.
+  /// The manager tries the next mode only for UnsupportedMode or ContractMismatch during package
+  /// validation. A subsequent failure to load or activate the selected plugin never switches modes.
+  std::vector<ExecutionMode> modes{ExecutionMode::WorkerProcess};
+};
+
+/// @brief Result of synchronizing a host-managed plugin without activating its code.
+enum class BundledStatus {
+  Installed,       ///< A new installation was committed.
+  Updated,         ///< The package digest, execution mode or service grants changed.
+  Unchanged,       ///< The snapshot and approval were already selected. Stored files may have been repaired.
+  RestartRequired, ///< A different in-process digest is selected. Sync on the next launch. Nothing was staged.
+  Failed,          ///< A directory entry failed to synchronize. See BundledResult::error.
+};
+
+/// @brief Outcome for one package directory processed by SyncBundledPackages().
+struct BundledResult {
+  /// Package ID expected from the directory name.
+  std::string plugin_id;
+  /// Whether the package was accepted, deferred or rejected.
+  BundledStatus status;
+  /// Failure category, present only for Failed.
+  std::optional<ErrorCode> error;
+  /// Diagnostic text when the package failed.
+  std::string message;
+};
+#endif
 
 namespace detail {
 struct ManifestParser;
@@ -338,19 +371,30 @@ struct PackageInspection {
   std::optional<PackageApproval> approval;
 };
 
+/// @brief Ownership recorded by the host's installation or synchronization operation.
+///
+/// The manager persists ownership in the profile. A package manifest cannot claim an existing ID
+/// or switch its owner. Profiles without an origin field treat the installation as User.
+enum class PluginOrigin {
+  User,    ///< Installed and upgraded through the ordinary user approval flow.
+  Bundled, ///< Shipped and updated by the host. Users can change settings and enablement.
+};
+
 /// @brief Snapshot of an installed plugin and its activation status.
 struct PluginInfo {
   /// Metadata for the approved package snapshot.
   PackageInfo package;
   /// Persisted enablement flag.
   bool enabled;
-  /// Execution mode selected at installation.
+  /// Execution mode selected at installation or by the most recent bundled sync.
   ExecutionMode mode;
-  /// Process ID of the active worker. Empty for an in-process package or while no worker is running.
-  /// Several Android packages can share this PID; activation identity is package and generation scoped.
+  /// Process ID of a connected worker, if available. Empty for in-process plugins and iOS App Extensions.
+  /// Several Android packages can share a PID. Each activation belongs to one package and generation.
   std::optional<std::uint32_t> worker_pid;
-  /// Approved replacement waiting for a new host process, if any.
+  /// Replacement staged by UpgradePackage(). A deferred bundled sync leaves this field empty.
   std::optional<PackageInfo> pending_upgrade;
+  /// Installation ownership, independent of execution mode. Only the host can remove a bundled plugin.
+  PluginOrigin origin = PluginOrigin::User;
 };
 
 /// @brief Catalog or runtime change reported by a plugin manager.
@@ -369,7 +413,7 @@ enum class PluginCatalogChange {
   Enabled,        ///< The installed package was enabled.
   Disabled,       ///< The package was disabled and admission to new calls closed.
   UpgradePending, ///< A replacement was approved for application after host restart.
-  Upgraded,       ///< The replacement became the installed package.
+  Upgraded,       ///< A replacement or a change to a bundled package's approval was committed.
   Uninstalled,    ///< The package was removed from the catalog.
   SettingsChanged, ///< A new settings revision committed. It takes effect on the next activation.
 };
@@ -561,9 +605,10 @@ private:
 
 /// @brief Owns a plugin profile and activates approved packages in their selected execution modes.
 ///
-/// Register extension points and provide host services before installing or creating their contributions.
-/// Installed packages, enablement, and approvals persist in the profile. Register points and provide services
-/// again when opening a new manager.
+/// On each launch, register the extension points, host services and optional package verifier. If the host
+/// ships plugins, synchronize them before loading modules. Await ApplyPendingChanges() for staged upgrades,
+/// then query the catalog and create extensions. Reopening the profile restores installations, ownership,
+/// enablement, approvals and settings. The host supplies its bundled package sources on each sync.
 ///
 /// Each profile has a single owning manager. Coordinate its destruction with callers.
 /// Use the owning HuxerUI application thread for extension handles and manager operations. Catalog queries remain
@@ -651,9 +696,10 @@ public:
     Provide(Contract<Interface>::Info, std::move(implementation), std::move(dispatch));
   }
 
-  /// @brief Registers the host trust policy used by inspection, installation, and upgrades.
-  /// An empty function clears the policy. Each operation uses the policy in effect when it starts.
-  /// Register the policy before calling ApplyPendingChanges() at startup.
+  /// @brief Registers the host trust policy for inspection, installation, upgrades and bundled sync.
+  /// Register before synchronizing bundled packages or applying pending upgrades. Each operation
+  /// captures the policy when it starts. A directory sync verifies even a previously installed digest.
+  /// @param verifier Callback that accepts or rejects a private snapshot, or an empty function to clear it.
   /// @throws Error With Closed after shutdown or ReentrantCall from a host callback.
   void SetPackageVerifier(PackageVerifier verifier);
 
@@ -699,23 +745,26 @@ public:
   /// @throws Error With ApprovalMismatch for changed bytes, PackageRejected for failed trust verification,
   /// ContractMismatch for an unregistered point or a different SDK identity, or UnsupportedMode for an
   /// unavailable mode. InvalidArgument reports invalid grants, AlreadyInstalled a different install or
-  /// grant list, and Busy an active plugin that needs repair.
+  /// grant list, BundledPlugin a host-managed ID, and Busy an active plugin that needs repair.
   Task<void> InstallPackage(File source, PackageApproval approval, InstallOptions options = {});
 
   /// @brief Replaces an installed plugin with an approved local package.
   ///
-  /// Use the same plugin identifier, a different release version, and the installed execution mode.
+  /// Use the same plugin identifier and installed execution mode. A different digest may reuse a version.
+  /// Approving the current digest and service grants again returns Applied without activating the plugin.
+  /// Changing grants through this operation requires a different digest.
   /// Verification runs before retiring the current generation. Validation of an enabled candidate runs
   /// OnActivate and constructs each factory on a copy of plugin data. The package, grants, data, and
-  /// compatible settings are committed together. Disabled plugins stay disabled. In-process upgrades
-  /// require a host restart and reverify the staged source when applied.
+  /// compatible settings are committed together. Disabled plugins stay disabled. An in-process upgrade
+  /// can apply immediately until this process selects a different digest for the plugin. After that,
+  /// restart the host and call ApplyPendingChanges() to re-verify and apply the staged replacement.
   /// @param source Local directory or ZIP bundle that was inspected.
   /// @param approval Installed digest, approval for the replacement, and its complete service grants.
   /// @return Lazy Task yielding the upgrade status. After admission, cancelling the wait lets the
   /// manager finish the transaction.
   /// @throws Error With ApprovalMismatch for changed bytes, PackageRejected for failed trust verification,
-  /// NotFound for an uninstalled plugin, Busy for a concurrent change, or the validation or I/O failure
-  /// that prevented commit.
+  /// InvalidArgument for changed grants on the same digest, BundledPlugin for a host-managed installation,
+  /// NotFound for an uninstalled plugin, Busy for a concurrent change, or a validation or I/O failure.
   Task<UpgradeStatus> UpgradePackage(File source, UpgradeApproval approval);
 #endif
 
@@ -729,20 +778,68 @@ public:
   /// @param expected_digest Digest of the installed snapshot being removed.
   /// @param data Policy for the plugin's current data directory and saved settings.
   /// @return Lazy Task that completes after uninstall and the first attempt to clean up files.
-  /// @throws Error With ApprovalMismatch for a changed digest, NotFound for an uninstalled plugin,
-  /// Busy for a concurrent change, or Io if the profile cannot be committed.
+  /// @throws Error With BundledPlugin for a host-managed installation, ApprovalMismatch for a changed digest,
+  /// NotFound for an uninstalled plugin, Busy for a concurrent change, or Io if the profile cannot be committed.
   Task<UninstallStatus> UninstallPackage(std::string_view plugin_id, std::string_view expected_digest,
                                          PluginDataPolicy data = PluginDataPolicy::Keep);
 
   /// @brief Applies upgrades staged in an earlier host process.
   ///
-  /// Await after registering extension points and host services and before creating extensions. A failed
+  /// Register extension points and host services and synchronize bundled packages first. Await this
+  /// operation before creating extensions. Only UpgradePackage() stages pending changes. A failed
   /// candidate leaves the previous snapshot selected. If the candidate was loaded in process, its
   /// library stays mapped and loading the previous snapshot requires another host process.
   /// On iOS this returns an empty list because updates are installed by the system.
   /// @return Lazy Task yielding one result for each eligible pending change it attempted.
   /// @throws Error With Closed after shutdown or ReentrantCall from a host callback.
   Task<std::vector<PendingChangeResult>> ApplyPendingChanges();
+
+#if !HPK_PLATFORM_IOS
+  /// @brief Installs or refreshes one host-distributed package before creating extensions.
+  ///
+  /// A new package starts enabled. A refresh can reuse the version string and preserves enablement,
+  /// the data directory and compatible settings. The manager commits the snapshot without running
+  /// factories or OnActivate. If the next activation fails, the new snapshot remains selected.
+  /// Use this operation for archives, custom layouts or packages requiring specific service grants.
+  /// @param source Package directory or ZIP supplied by the host.
+  /// @param approval Exact approval from InspectPackage(). The configured verifier runs again.
+  /// @param options Execution mode and complete replacement list of service grants.
+  /// @return Installed, Updated or Unchanged on success. RestartRequired leaves the current snapshot
+  /// selected. Supply the package again in a new host process, as no pending upgrade is staged.
+  /// @throws Error With AlreadyInstalled for a user installation, Busy if the generation is in use,
+  /// ApprovalMismatch for changed bytes, PackageRejected for failed verification, or a validation or I/O error.
+  /// @see SyncBundledPackages(), RemoveBundledPackage()
+  Task<BundledStatus> SyncBundledPackage(File source, PackageApproval approval, InstallOptions options = {});
+
+  /// @brief Synchronizes packages from a trusted host directory in plugin ID order.
+  ///
+  /// Only immediate subdirectories containing plugin.json are candidates. The manager skips archives
+  /// and subdirectories without a manifest. It enumerates the root before committing any changes.
+  /// Each package is verified and committed independently, with the same activation and data semantics
+  /// as SyncBundledPackage(). A failed entry leaves other commits intact. Missing IDs remain installed.
+  ///
+  /// Directory sync replaces the service grants with an empty list, even for an unchanged digest.
+  /// Keep packages that require host services outside this scan and use SyncBundledPackage() for them.
+  /// @param directory Host-controlled root. Each candidate's directory name must match its manifest ID.
+  /// @param options Permitted execution modes in preference order.
+  /// @return One result per candidate. Failed entries carry an error code and a diagnostic message.
+  /// @throws Error With Io for enumeration failure, InvalidArgument for an invalid mode list, Closed
+  /// after shutdown or ReentrantCall from a host callback.
+  /// @see BundledOptions, BundledResult, SetPackageVerifier()
+  Task<std::vector<BundledResult>> SyncBundledPackages(File directory, BundledOptions options = {});
+
+  /// @brief Retires a package no longer shipped by the host, retaining data and saved settings.
+  ///
+  /// Remove the package from the host distribution first. A later sync that includes the ID can
+  /// reinstall it. Release handles that borrow native interfaces before awaiting removal.
+  /// @param plugin_id Identifier of the bundled installation to retire.
+  /// @param expected_digest Currently installed digest approved for removal.
+  /// @return Removed when cleanup finishes or CleanupPending if files are still in use or could not be removed.
+  /// @throws Error With InvalidArgument for a user installation, ApprovalMismatch for a stale digest,
+  /// NotFound for a missing ID, Busy for a concurrent change, or Io if the profile cannot be committed.
+  /// @see UninstallPackage(), PluginOrigin
+  Task<UninstallStatus> RemoveBundledPackage(std::string_view plugin_id, std::string_view expected_digest);
+#endif
 
   /// @brief Persists enablement and retires the active plugin when disabling it.
   ///
@@ -756,7 +853,7 @@ public:
   Task<void> SetEnabled(std::string_view plugin_id, bool enabled);
 
   /// @brief Reads the installed catalog without activating plugins.
-  /// @return A snapshot of installed packages, enablement flags, and available worker process IDs.
+  /// @return Installed packages with ownership, enablement, execution mode, available worker PIDs and staged upgrades.
   /// @see ListExtensions()
   std::vector<PluginInfo> ListPlugins() const;
 

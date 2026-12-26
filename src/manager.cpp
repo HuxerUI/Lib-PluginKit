@@ -391,8 +391,12 @@ struct ApprovedOptions {
   ExecutionMode mode;
   std::vector<std::string> services;
 };
+
+// The shared install path returns a status even on iOS, where InstallPackage() discards it.
+enum class InstallResult { Installed, Updated, Unchanged };
 #else
 using ApprovedOptions = InstallOptions;
+using InstallResult = BundledStatus;
 #endif
 
 struct Installed {
@@ -406,6 +410,7 @@ struct Installed {
 #if HPK_PLATFORM_IOS
   std::string system_extension;
 #endif
+  PluginOrigin origin = PluginOrigin::User;
 };
 
 Bytes EncodeEffectiveSettings(const Installed& installed) {
@@ -477,8 +482,10 @@ Installed ReadInstalled(const Json& entry) {
   return {std::move(info), std::move(manifest), entry.at("enabled").get<bool>(), std::move(approval), std::move(data),
           std::move(revision), std::move(overrides), std::move(system)};
 #else
+  const auto origin = entry.value("origin", "user");
+  if (origin != "user" && origin != "bundled") throw Error(ErrorCode::Io, "Invalid installation origin");
   return {std::move(info), std::move(manifest), entry.at("enabled").get<bool>(), std::move(approval), std::move(data),
-          std::move(revision), std::move(overrides)};
+          std::move(revision), std::move(overrides), origin == "bundled" ? PluginOrigin::Bundled : PluginOrigin::User};
 #endif
 }
 
@@ -488,6 +495,8 @@ Json DescribeInstalled(const Installed& plugin) {
           {"settings", {{"revision", plugin.settings_revision}, {"overrides", DescribeSavedSettings(plugin.overrides)}}}};
 #if HPK_PLATFORM_IOS
   result["system_extension"] = plugin.system_extension;
+#else
+  result["origin"] = plugin.origin == PluginOrigin::Bundled ? "bundled" : "user";
 #endif
   return result;
 }
@@ -524,7 +533,7 @@ Profile ReadProfile(const fs::path& file) {
       const auto current = result.plugins.find(id);
       if (current == result.plugins.end() || current->second.info.digest != upgrade.expected_digest ||
           current->second.approval.mode != upgrade.target.approval.mode ||
-          current->second.info.version == upgrade.target.info.version ||
+          current->second.origin != PluginOrigin::User || upgrade.target.origin != PluginOrigin::User ||
           current->second.info.digest == upgrade.target.info.digest || !IsDigest(upgrade.process) ||
           (upgrade.bundle_digest && !IsDigest(*upgrade.bundle_digest)) ||
           (!upgrade.applying && upgrade.target.approval.mode != ExecutionMode::InProcess) ||
@@ -709,48 +718,55 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
     return approved;
   }
 
+  void CleanupFiles();
+  void CleanupFilesAfterCommit() noexcept;
+  void PruneExitedWorkers();
+  bool IsChangingPackage(std::string_view id) const;
+  bool IsPluginBusy(std::string_view id, const Installed& installed) const;
+
+  std::shared_ptr<const PackageVerifier> GetVerifier() const;
+#if HPK_PLATFORM_IOS
+  Task<PackageInspection> Inspect(SystemExtensionCandidate source);
+  void ValidateSystemFactories(const Package& package) const;
+#else
+  Task<PackageInspection> Inspect(File source);
+#endif
+  InstallResult Install(PreparedPackage& prepared, ApprovedOptions options, PluginOrigin origin = PluginOrigin::User,
+                        std::span<const ExecutionMode> modes = {});
   void ValidatePackage(const PackageInfo& info, ApprovedOptions& approval) const;
   void StorePackage(const Package& package);
 #if !HPK_PLATFORM_IOS
   Package VerifyPackage(std::string_view digest) const;
 #endif
+
+  std::vector<std::shared_ptr<Worker>> ActiveAndRetiredWorkers(std::string_view id) const;
+  Task<void> RetirePlugin(const std::string& id, PluginStopReason reason);
+#if HPK_PLATFORM_IOS
+  Task<UpgradeStatus> Upgrade(SystemExtensionCandidate source, UpgradeApproval approval);
+#else
+  Task<UpgradeStatus> Upgrade(File source, UpgradeApproval approval);
+  Task<UpgradeStatus> ApplyUpgrade(std::string id, std::optional<PreparedPackage> source, UpgradeApproval approval = {});
+#endif
+  Task<UninstallStatus> Uninstall(std::string id, std::string expected_digest, PluginDataPolicy data,
+                                  PluginOrigin origin = PluginOrigin::User);
+  Task<std::vector<PendingChangeResult>> ApplyPending();
+
+  Task<void> SetEnabled(std::string id, bool enabled);
+  Task<void> ChangeLocalEnabled(const std::string& id, bool enabled);
+  void ChangeWorkerEnabled(const std::string& id, bool enabled, std::stop_token stop);
+  PluginInfo DescribePlugin(const Installed& installed) const;
+  Task<void> SetSettings(std::string id, std::string expected_revision, SettingValues overrides);
+
   PluginStartup Startup(const Installed& installed) const;
 #if !HPK_PLATFORM_IOS
   std::shared_ptr<LocalPlugin> MakeLocal(const Installed& installed, PluginStartup startup,
                                         std::shared_ptr<PluginRun> run = {});
-#endif
-#if !HPK_PLATFORM_IOS
   std::shared_ptr<Worker> MakeWorker(const Package& package, std::vector<RegisteredService> granted,
                                      PluginStartup startup, std::shared_ptr<PluginRun> run,
                                      Deadline deadline = std::chrono::steady_clock::now() + DefaultTimeout);
 #endif
-  std::vector<std::shared_ptr<Worker>> ActiveAndRetiredWorkers(std::string_view id) const;
   WorkerStart StartWorker(const std::string& id, const std::stop_token& admission,
                           Deadline deadline, std::stop_token stop);
-  Task<void> ChangeLocalEnabled(const std::string& id, bool enabled);
-  void ChangeWorkerEnabled(const std::string& id, bool enabled, std::stop_token stop);
-  Task<void> SetEnabled(std::string id, bool enabled);
-  Task<void> SetSettings(std::string id, std::string expected_revision, SettingValues overrides);
-#if HPK_PLATFORM_IOS
-  Task<PackageInspection> Inspect(SystemExtensionCandidate source);
-  Task<UpgradeStatus> Upgrade(SystemExtensionCandidate source, UpgradeApproval approval);
-  void ValidateSystemFactories(const Package& package) const;
-#else
-  Task<PackageInspection> Inspect(File source);
-  Task<UpgradeStatus> Upgrade(File source, UpgradeApproval approval);
-  Task<UpgradeStatus> ApplyUpgrade(std::string id, std::optional<PreparedPackage> source, UpgradeApproval approval = {});
-#endif
-  void Install(Package& package, ApprovedOptions options);
-  std::shared_ptr<const PackageVerifier> GetVerifier() const;
-  Task<UninstallStatus> Uninstall(std::string id, std::string expected_digest, PluginDataPolicy data);
-  Task<std::vector<PendingChangeResult>> ApplyPending();
-  Task<void> RetirePlugin(const std::string& id, PluginStopReason reason);
-  PluginInfo DescribePlugin(const Installed& installed) const;
-  void CleanupFiles();
-  bool IsChangingPackage(std::string_view id) const;
-  bool IsPluginBusy(std::string_view id, const Installed& installed) const;
-  void CleanupFilesAfterCommit() noexcept;
-  void PruneExitedWorkers();
 
   void Commit(Profile candidate) {
     // Publish the candidate in memory after the profile file is committed.
@@ -964,6 +980,7 @@ std::string_view ErrorName(ErrorCode code) noexcept {
     case ErrorCode::Ambiguous: return "ambiguous";
     case ErrorCode::SettingsChanged: return "settings_changed";
     case ErrorCode::PackageRejected: return "package_rejected";
+    case ErrorCode::BundledPlugin: return "bundled_plugin";
   }
   return "unknown";
 }
@@ -1100,8 +1117,7 @@ Task<void> PluginManager::InstallPackage(SystemExtensionCandidate source, Packag
     co_await RunTransport([self = impl.shared_from_this(), source = std::move(source), approval = std::move(approval),
                            options = std::move(options), policy = std::move(policy)](std::stop_token stop) mutable {
       auto prepared = PreparePackage(self->profile, source, policy, stop, &approval);
-      RequireAccepted(prepared);
-      self->Install(prepared.package, {ExecutionMode::WorkerProcess, std::move(options.services)});
+      self->Install(prepared, {ExecutionMode::WorkerProcess, std::move(options.services)});
     });
   });
 }
@@ -1176,14 +1192,16 @@ Task<void> PluginManager::InstallPackage(File source, PackageApproval approval, 
     co_await RunTransport([self = impl.shared_from_this(), source = std::move(source), approval = std::move(approval),
                            options = std::move(options), policy = std::move(policy)](std::stop_token) mutable {
       auto prepared = PreparePackage(self->profile, source, policy, &approval);
-      RequireAccepted(prepared);
-      self->Install(prepared.package, std::move(options));
+      self->Install(prepared, std::move(options));
     });
   });
 }
 #endif
 
-void PluginManager::Impl::Install(Package& package, ApprovedOptions options) {
+InstallResult PluginManager::Impl::Install(PreparedPackage& prepared, ApprovedOptions options, PluginOrigin origin,
+                                          std::span<const ExecutionMode> modes) {
+  RequireAccepted(prepared);
+  auto& package = prepared.package;
 #if !HPK_PLATFORM_IOS
   package.module_file.reset();
 #endif
@@ -1191,44 +1209,81 @@ void PluginManager::Impl::Install(Package& package, ApprovedOptions options) {
   if (closed) throw Error(ErrorCode::Closed, "The plugin manager is closed");
   RequireIdle(package.info.id);
   PruneExitedWorkers();
-  ValidatePackage(package.info, options);
-#if HPK_PLATFORM_IOS
-  ValidateSystemFactories(package);
-#endif
   const auto& installed = profile_state.plugins;
   const auto current = installed.find(package.info.id);
-  if (current != installed.end() && current->second.info.digest != package.info.digest) {
-    throw Error(ErrorCode::AlreadyInstalled, "A different package is installed for this plugin ID");
+  // Matching bytes alone never transfer ownership between the host and a user installation.
+  if (current != installed.end() && current->second.origin != origin) {
+    if (origin == PluginOrigin::User) throw Error(ErrorCode::BundledPlugin, "The host manages this plugin");
+    throw Error(ErrorCode::AlreadyInstalled, "A user installation owns this plugin ID");
   }
-  if (current != installed.end() &&
-      (current->second.approval.mode != options.mode || current->second.approval.services != options.services)) {
-    throw Error(ErrorCode::AlreadyInstalled, "The installed package already has a different approval");
+  // Only consider fallbacks explicitly approved by the host, before running any plugin code.
+  if (modes.empty()) {
+    ValidatePackage(package.info, options);
+  } else {
+    for (const auto mode : modes) {
+      options.mode = mode;
+      try {
+        ValidatePackage(package.info, options);
+        break;
+      } catch (const Error& error) {
+        if (mode == modes.back() ||
+            (error.Code() != ErrorCode::UnsupportedMode && error.Code() != ErrorCode::ContractMismatch)) throw;
+      }
+    }
+  }
+#if HPK_PLATFORM_IOS
+  ValidateSystemFactories(package);
+#else
+  if (origin == PluginOrigin::Bundled && options.mode == ExecutionMode::InProcess &&
+      InProcessVersionRequiresRestart(profile, package.info.id, package.info.digest)) {
+    // The host supplies the current distribution again on startup. Only ordinary upgrades stage a replacement.
+    return InstallResult::RestartRequired;
+  }
+#endif
+  const bool changed = current != installed.end() &&
+      (current->second.info.digest != package.info.digest || current->second.approval.mode != options.mode ||
+       current->second.approval.services != options.services);
+  if (changed && origin == PluginOrigin::User) {
+    throw Error(ErrorCode::AlreadyInstalled, "The installed package has a different digest or approval");
   }
   if (current != installed.end()) {
 #if HPK_PLATFORM_IOS
     if (current->second.system_extension != package.system_extension) {
       throw Error(ErrorCode::AlreadyInstalled, "The installed plugin belongs to a different system extension");
     }
-    return;
+    return InstallResult::Unchanged;
 #else
-    const auto destination = PackageDirectory(package.info.digest);
-    try {
-      if (ReadPackage(destination).info.digest == package.info.digest) return;
-    } catch (const Error&) {
-      // Reinstall the approved bytes if the stored copy is unreadable.
+    const auto& id = package.info.id;
+    if (!changed) {
+      try {
+        if (ReadPackage(PackageDirectory(package.info.digest)).info.digest == package.info.digest) {
+          return InstallResult::Unchanged;
+        }
+      } catch (const Error&) {
+        // Reinstall the approved bytes if the stored copy is unreadable.
+      }
     }
-    if (workers.contains(package.info.id) || local_plugins.contains(package.info.id) ||
-        retired_workers.contains(package.info.digest)) {
-      throw Error(ErrorCode::Busy, "Disable the plugin before repairing its package");
+    // A handle may already refer to this generation even before its first call starts the worker.
+    if (workers.contains(id) || local_plugins.contains(id) || admissions.contains(id) ||
+        retired_workers.contains(package.info.digest) || retired_workers.contains(current->second.info.digest)) {
+      throw Error(ErrorCode::Busy, "Sync before creating handles or disable the plugin before replacing its package");
     }
 #endif
   }
 
+#if !HPK_PLATFORM_IOS
+  if (!prepared.staging) {
+    // StorePackage moves its input into the profile. Keep the host's distribution directory intact.
+    prepared.staging = std::make_unique<PackageStaging>(profile, "incoming-");
+    package = StagePackage(package, prepared.staging->Path());
+    package.module_file.reset();
+  }
+#endif
   StorePackage(package);
+  const auto identity = Identity(package.info);
+  auto candidate = profile_state;
+  const auto id = package.info.id;
   if (current == installed.end()) {
-    const auto identity = Identity(package.info);
-    auto candidate = profile_state;
-    const auto id = package.info.id;
     auto retained = candidate.retained_data.extract(id);
     auto data = retained.empty() ? DefaultDataName(id) : std::move(retained.mapped().directory);
 #if HPK_PLATFORM_IOS
@@ -1246,11 +1301,23 @@ void PluginManager::Impl::Install(Package& package, ApprovedOptions options) {
                     , std::move(package.system_extension)
 #endif
     };
+    entry.origin = origin;
     candidate.plugins.emplace(id, std::move(entry));
-    Commit(std::move(candidate));
-    events->CatalogChanged(identity, PluginCatalogChange::Installed);
-    CleanupFilesAfterCommit();
+  } else if (changed) {
+    // Keep the data directory in place. The next activation runs OnActivate and any plugin data migration.
+    auto& entry = candidate.plugins.at(id);
+    entry.info = std::move(package.info);
+    entry.manifest = std::move(package.manifest);
+    entry.approval = std::move(options);
+    entry.overrides = RetainOverrides(entry.info.settings_schema, entry.overrides);
+    entry.settings_revision = NewToken();
+  } else {
+    return InstallResult::Unchanged;
   }
+  Commit(std::move(candidate));
+  events->CatalogChanged(identity, changed ? PluginCatalogChange::Upgraded : PluginCatalogChange::Installed);
+  CleanupFilesAfterCommit();
+  return changed ? InstallResult::Updated : InstallResult::Installed;
 }
 
 void PluginManager::Impl::ValidatePackage(const PackageInfo& info, ApprovedOptions& options) const {
@@ -1484,11 +1551,9 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
     PruneExitedWorkers();
     if (source) {
       auto& package = source->package;
+      if (current.origin == PluginOrigin::Bundled) throw Error(ErrorCode::BundledPlugin, "The host manages this plugin");
       if (current.info.digest != approval.expected_digest) {
         throw Error(ErrorCode::ApprovalMismatch, "The installed or replacement package digest changed");
-      }
-      if (current.info.version == package.info.version) {
-        throw Error(ErrorCode::InvalidArgument, "An upgrade requires a different plugin release version");
       }
       if (const auto existing = profile_state.upgrades.find(id); existing != profile_state.upgrades.end()) {
         throw Error(ErrorCode::Busy, existing->second.applying
@@ -1502,6 +1567,13 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
       }
       identity = Identity(package.info);
       RequireAccepted(*source);
+      if (current.info.digest == package.info.digest) {
+        if (options.services != current.approval.services) {
+          throw Error(ErrorCode::InvalidArgument, "An unchanged package cannot replace its service grants");
+        }
+        change->ReleaseLocked();
+        co_return UpgradeStatus::Applied;
+      }
       stage = PluginFailureStage::StagePackage;
       package.module_file.reset();
       StorePackage(package);
@@ -1527,7 +1599,8 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
     replacement->settings_revision = NewToken();
     auto next = profile_state;
     stage = PluginFailureStage::Commit;
-    if (source && current.approval.mode == ExecutionMode::InProcess) {
+    if (source && current.approval.mode == ExecutionMode::InProcess &&
+        InProcessVersionRequiresRestart(profile, id, replacement->info.digest)) {
       // Retain the exact archive used for approval until the restarted host reapplies its current policy.
       if (source->bundle) {
         const auto destination = PendingBundle(*bundle_digest);
@@ -1600,7 +1673,7 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
       worker = MakeWorker(package, std::move(granted), std::move(startup), run);
       stage = PluginFailureStage::ValidateFactories;
       co_await RunTransport([worker](std::stop_token stop) { worker->ValidateFactories(stop); });
-      if (!worker->Pid()) throw Error(ErrorCode::WorkerExited, "The candidate worker exited during validation");
+      if (!worker->Connected()) throw Error(ErrorCode::WorkerExited, "The candidate worker exited during validation");
     } else if (replacement->enabled) {
       stage = PluginFailureStage::ValidateFactories;
       run = events->Start(*identity, replacement->settings_revision, true);
@@ -1681,7 +1754,7 @@ Task<UninstallStatus> PluginManager::UninstallPackage(std::string_view id, std::
 }
 
 Task<UninstallStatus> PluginManager::Impl::Uninstall(std::string id, std::string expected_digest,
-                                                    PluginDataPolicy data) {
+                                                    PluginDataPolicy data, PluginOrigin origin) {
   if (data != PluginDataPolicy::Keep && data != PluginDataPolicy::Delete) {
     throw Error(ErrorCode::InvalidArgument, "Invalid plugin data policy");
   }
@@ -1689,6 +1762,10 @@ Task<UninstallStatus> PluginManager::Impl::Uninstall(std::string id, std::string
   {
     std::lock_guard lock(mutex);
     const auto& current = RequireInstalled(id);
+    if (current.origin != origin) {
+      if (origin == PluginOrigin::User) throw Error(ErrorCode::BundledPlugin, "The host manages this plugin");
+      throw Error(ErrorCode::InvalidArgument, "The plugin is a user installation");
+    }
     if (current.info.digest != expected_digest) throw Error(ErrorCode::ApprovalMismatch, "The installed digest changed");
     change.emplace(*this, id);
   }
@@ -1769,6 +1846,77 @@ Task<std::vector<PendingChangeResult>> PluginManager::Impl::ApplyPending() {
   co_return results;
 #endif
 }
+
+#if !HPK_PLATFORM_IOS
+Task<BundledStatus> PluginManager::SyncBundledPackage(File source, PackageApproval approval, InstallOptions options) {
+  return RunManagement<BundledStatus>(impl_, [source = std::move(source), approval = std::move(approval),
+                                              options = std::move(options)](Impl& impl) mutable {
+    return RunTransport([self = impl.shared_from_this(), source = std::move(source), approval = std::move(approval),
+                         options = std::move(options), policy = impl.GetVerifier()](std::stop_token) mutable {
+      auto prepared = PreparePackage(self->profile, source, policy, &approval);
+      return self->Install(prepared, std::move(options), PluginOrigin::Bundled);
+    });
+  });
+}
+
+Task<std::vector<BundledResult>> PluginManager::SyncBundledPackages(File directory, BundledOptions options) {
+  return RunManagement<std::vector<BundledResult>>(impl_, [directory = std::move(directory),
+                                                           options = std::move(options)](Impl& impl) mutable {
+    return RunTransport([self = impl.shared_from_this(), directory = std::move(directory),
+                         modes = std::move(options.modes), policy = impl.GetVerifier()](std::stop_token) {
+      if (modes.empty() || modes.size() > 2 || (modes.size() == 2 && modes.front() == modes.back()) ||
+          std::ranges::any_of(modes, [](auto mode) {
+            return mode != ExecutionMode::InProcess && mode != ExecutionMode::WorkerProcess;
+          })) {
+        throw Error(ErrorCode::InvalidArgument, "Expected distinct bundled execution modes in preference order");
+      }
+      // Finish enumeration before changing the catalog. Never infer removal from a missing directory.
+      std::vector<fs::path> paths;
+      try {
+        const auto root = NativePath(directory);
+        RequireManagedDirectory(root);
+        for (const auto& entry : fs::directory_iterator(root)) {
+          if (fs::is_directory(entry.symlink_status())) paths.push_back(entry.path());
+        }
+      } catch (const fs::filesystem_error& error) {
+        throw Error(ErrorCode::Io, "Cannot enumerate bundled plugins: " + std::string(error.what()));
+      }
+      std::ranges::sort(paths);
+      std::vector<BundledResult> results;
+      for (const auto& path : paths) {
+        BundledResult result{PathText(path.filename()), BundledStatus::Failed, {}, {}};
+        try {
+          RequireManagedDirectory(path, ErrorCode::InvalidPackage);
+          if (fs::symlink_status(path / "plugin.json").type() == fs::file_type::not_found) continue;
+          // Without a verifier, defer the private copy until a snapshot needs to be installed or repaired.
+          auto prepared = policy ? PreparePackage(self->profile, File(PathText(path)), policy)
+                                 : PreparedPackage{nullptr, {}, ReadPackage(path), {}, {}};
+          if (prepared.package.info.id != result.plugin_id) {
+            throw Error(ErrorCode::InvalidPackage, "The bundled directory name must match the manifest ID");
+          }
+          result.status = self->Install(prepared, {}, PluginOrigin::Bundled, modes);
+        } catch (const Error& error) {
+          if (error.Code() == ErrorCode::Closed) throw;
+          result.error = error.Code();
+          result.message = error.what();
+        } catch (const fs::filesystem_error& error) {
+          result.error = ErrorCode::Io;
+          result.message = error.what();
+        }
+        results.push_back(std::move(result));
+      }
+      return results;
+    });
+  });
+}
+
+Task<UninstallStatus> PluginManager::RemoveBundledPackage(std::string_view id, std::string_view expected_digest) {
+  return RunManagement<UninstallStatus>(impl_, [id = std::string(id), digest = std::string(expected_digest)]
+                                       (Impl& impl) mutable {
+    return impl.Uninstall(std::move(id), std::move(digest), PluginDataPolicy::Keep, PluginOrigin::Bundled);
+  });
+}
+#endif
 
 Task<void> PluginManager::SetEnabled(std::string_view id, bool enabled) {
   return RunManagement<void>(impl_, [id = std::string(id), enabled](Impl& impl) mutable {
@@ -1857,6 +2005,15 @@ std::vector<PluginInfo> PluginManager::ListPlugins() const {
   return result;
 }
 
+PluginInfo PluginManager::Impl::DescribePlugin(const Installed& plugin) const {
+  const auto worker = workers.find(plugin.info.id);
+  const auto upgrade = profile_state.upgrades.find(plugin.info.id);
+  return {plugin.info, plugin.enabled, plugin.approval.mode,
+          worker == workers.end() ? std::nullopt : worker->second->ConnectedPid(),
+          upgrade == profile_state.upgrades.end() ? std::nullopt : std::optional(upgrade->second.target.info),
+          plugin.origin};
+}
+
 SettingsSnapshot PluginManager::GetSettings(std::string_view plugin_id, const Locale& locale) const {
   std::lock_guard lock(impl_->mutex);
   const auto& installed = impl_->RequireInstalled(plugin_id);
@@ -1910,14 +2067,6 @@ std::optional<PluginDiagnostics> PluginManager::Diagnostics(std::string_view plu
   const bool restart_required = installed.approval.mode == ExecutionMode::InProcess &&
       InProcessVersionRequiresRestart(impl_->profile, plugin_id, installed.info.digest);
   return impl_->events->Snapshot(impl_->DescribePlugin(installed), restart_required);
-}
-
-PluginInfo PluginManager::Impl::DescribePlugin(const Installed& plugin) const {
-  const auto worker = workers.find(plugin.info.id);
-  const auto upgrade = profile_state.upgrades.find(plugin.info.id);
-  return {plugin.info, plugin.enabled, plugin.approval.mode,
-          worker == workers.end() ? std::nullopt : worker->second->Pid(),
-          upgrade == profile_state.upgrades.end() ? std::nullopt : std::optional(upgrade->second.target.info)};
 }
 
 std::vector<ExtensionInfo> PluginManager::List(std::string_view point, ContractInfo contract,
@@ -1996,6 +2145,26 @@ std::shared_ptr<ExtensionTarget> PluginManager::Create(std::string_view point, C
 #endif
 }
 
+PluginStartup PluginManager::Impl::Startup(const Installed& installed) const {
+  const auto& info = installed.info;
+#if HPK_PLATFORM_IOS
+  const auto key = system_data_key + "-" + Sha256(AsBytes(installed.data));
+  PluginStartup startup{{info.id, info.version, info.digest}, {}, key, {}, {}};
+#else
+  const auto directory = PackageDirectory(info.digest);
+  const auto data = DataDirectory(installed.data);
+  PluginStartup startup{{info.id, info.version, info.digest}, PathText(directory), PathText(data), {}, {}};
+#endif
+  startup.extensions.reserve(info.extensions.size());
+  for (const auto& extension : info.extensions) {
+    // The manifest selects the factory slot. The host supplies the contract the library must implement.
+    const auto& contract = RequirePackagePoint(extension.Point(), installed.approval.mode);
+    startup.extensions.push_back({extension.Point(), extension.ordinal_, contract.id, contract.version,
+                                  contract.fingerprint});
+  }
+  return startup;
+}
+
 #if !HPK_PLATFORM_IOS
 std::shared_ptr<LocalPlugin> PluginManager::Impl::MakeLocal(const Installed& installed, PluginStartup startup,
                                                            std::shared_ptr<PluginRun> run) {
@@ -2009,7 +2178,8 @@ std::shared_ptr<LocalPlugin> PluginManager::Impl::MakeLocal(const Installed& ins
       if (!current.enabled || current.info.digest != current_startup.identity.digest) {
         throw Error(ErrorCode::Closed, "The plugin generation is closed");
       }
-      // Creating a handle is lazy. Read the committed settings when the handle first activates the package.
+      // Native handles can activate during creation. Generated handles activate on first use.
+      // Both must see the settings committed at activation time.
       current_startup.settings = EncodeEffectiveSettings(current);
       return impl->events->Start(current_startup.identity, current.settings_revision);
     };
@@ -2034,29 +2204,7 @@ std::shared_ptr<LocalPlugin> PluginManager::Impl::MakeLocal(const Installed& ins
   return CreateLocalPlugin(callbacks, app_thread, std::move(load), std::move(startup), ApprovedServices(installed),
                            std::move(start), std::move(run));
 }
-#endif
 
-PluginStartup PluginManager::Impl::Startup(const Installed& installed) const {
-  const auto& info = installed.info;
-#if HPK_PLATFORM_IOS
-  const auto key = system_data_key + "-" + Sha256(AsBytes(installed.data));
-  PluginStartup startup{{info.id, info.version, info.digest}, {}, key, {}, {}};
-#else
-  const auto directory = PackageDirectory(info.digest);
-  const auto data = DataDirectory(installed.data);
-  PluginStartup startup{{info.id, info.version, info.digest}, PathText(directory), PathText(data), {}, {}};
-#endif
-  startup.extensions.reserve(info.extensions.size());
-  for (const auto& extension : info.extensions) {
-    // The manifest selects the factory slot. The host supplies the contract the library must implement.
-    const auto& contract = RequirePackagePoint(extension.Point(), installed.approval.mode);
-    startup.extensions.push_back({extension.Point(), extension.ordinal_, contract.id, contract.version,
-                                  contract.fingerprint});
-  }
-  return startup;
-}
-
-#if !HPK_PLATFORM_IOS
 std::shared_ptr<Worker> PluginManager::Impl::MakeWorker(const Package& package, std::vector<RegisteredService> granted,
                                                         PluginStartup startup, std::shared_ptr<PluginRun> run, Deadline deadline) {
   const auto executable = runtime->executable_ ? NativePath(*runtime->executable_) : fs::path{};

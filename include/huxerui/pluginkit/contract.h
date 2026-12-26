@@ -207,6 +207,8 @@ enum class ErrorCode : std::uint32_t {
   SettingsChanged,
   /// The host's package verifier rejected the prepared snapshot.
   PackageRejected,
+  /// The host manages this bundled package. Ordinary installation, upgrade and removal are unavailable.
+  BundledPlugin,
 };
 
 /// @brief A PluginKit failure with an error code and a human-readable diagnostic.

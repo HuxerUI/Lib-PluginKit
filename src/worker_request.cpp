@@ -649,7 +649,7 @@ void Worker::Abort(const Error& error) noexcept {
 }
 
 #if !HPK_PLATFORM_IOS
-bool Worker::Connected() const noexcept { return Pid().has_value(); }
+bool Worker::Connected() const noexcept { return ConnectedPid().has_value(); }
 #endif
 
 void Worker::Activate(Deadline deadline, std::stop_token stop, bool started, bool wait_for_slot) {

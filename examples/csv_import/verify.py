@@ -163,6 +163,13 @@ def plugin(listing, plugin_id):
     return next(item for item in listing["plugins"] if item["id"] == plugin_id)
 
 
+def stage_local_upgrade(host, profile, plugin_id, candidate, old, new):
+    loaded, staged = run(host, profile, commands=[
+        ("check-plugin-context", plugin_id), ("upgrade", candidate, old, new),
+    ])
+    assert loaded["ok"] and staged["result"] == "restart_required", (loaded, staged)
+
+
 def verify_bundle(host, hpk, package, faults, replacement, scratch):
     scratch.mkdir()
     target = json.loads((package / "plugin.json").read_text(encoding="utf-8"))["target"]
@@ -253,6 +260,10 @@ def verify_bundle(host, hpk, package, faults, replacement, scratch):
     env = {**os.environ, "HPK_CSV_TRUSTED_BUNDLE": str(trusted)}
     approved = run(host, profile, "inspect", source, env=env)
     assert approved["verification"]["accepted"] and approved["approval"] == approval, approved
+    shipped = scratch / "shipped zip"
+    synced = run(host, shipped, "sync-package", source, approval, "worker_process", "status", env=env)
+    assert synced["result"] == "installed", synced
+    assert run(host, shipped, "import", Path(__file__).with_name("sample.csv").resolve(), preview["id"])["ok"]
 
     # Extra publisher-owned files affect the ZIP approval, independent of the selected payload.
     with zipfile.ZipFile(source, "a") as archive:
@@ -261,6 +272,8 @@ def verify_bundle(host, hpk, package, faults, replacement, scratch):
     untrusted = run(host, profile, "inspect", source, env=env)
     assert not untrusted["verification"]["accepted"] and untrusted["approval"] is None, untrusted
     changed = run(host, profile, "inspect", source)
+    check_error(run(host, shipped, "sync-package", source, changed["approval"], "worker_process", env=env),
+                "package_rejected")
     check_error(run(host, profile, "install", source, changed["approval"], "worker_process", env=env),
                 "package_rejected")
     assert run(host, profile, "install", trusted, approval, "worker_process", env=env)["ok"]
@@ -307,12 +320,12 @@ def verify_bundle(host, hpk, package, faults, replacement, scratch):
 
     local = scratch / "local profile"
     assert run(host, local, "install", faults, old["digest"], "in_process")["ok"]
-    assert run(host, local, "upgrade", candidate, old["digest"], new["approval"])["result"] == "restart_required"
+    stage_local_upgrade(host, local, old["id"], candidate, old["digest"], new["approval"])
     retained = local / "pending-bundles"
     assert len(list(retained.iterdir())) == 1
     rejected = run(host, local, "list", env=env)
     assert plugin(rejected, old["id"])["digest"] == old["digest"] and not list(retained.iterdir()), rejected
-    assert run(host, local, "upgrade", candidate, old["digest"], new["approval"])["result"] == "restart_required"
+    stage_local_upgrade(host, local, old["id"], candidate, old["digest"], new["approval"])
     trusted_candidate = scratch / "trusted candidate"
     candidate.rename(trusted_candidate)
     updated = run(host, local, "list", env={**os.environ, "HPK_CSV_TRUSTED_BUNDLE": str(trusted_candidate)})
@@ -323,6 +336,71 @@ def installed_data(profile, plugin_id):
     state = json.loads((profile / "profile.json").read_text(encoding="utf-8"))
     record = next(entry for entry in state["plugins"] if entry["manifest"]["id"] == plugin_id)
     return profile / "data" / record["data"]
+
+
+def verify_bundled(host, faults, worker_csv, scratch):
+    root = scratch / "plugins"
+    profile = scratch / "bundled profile"
+    plugin_id = "example.csv-faults"
+    bundled = shutil.copytree(faults, root / plugin_id)
+    worker = shutil.copytree(worker_csv, root / "example.csv-worker")
+    manifest = worker / "plugin.json"
+    spec = json.loads(manifest.read_text(encoding="utf-8"))
+    spec["cpp_abi"] = "different-sdk"
+    manifest.write_text(json.dumps(spec), encoding="utf-8")
+    shutil.copytree(faults, root / "bad")  # The directory name must match the ID.
+    first = run(host, profile, "sync-bundled", root)
+    assert first["packages"] == {"bad": "invalid_package", plugin_id: "installed",
+                                 "example.csv-worker": "installed"}, first
+    listing = run(host, profile, "list")
+    entry = plugin(listing, plugin_id)
+    assert entry["origin"] == "bundled" and entry["mode"] == "in_process"
+    assert plugin(listing, "example.csv-worker")["mode"] == "worker_process"
+    old = entry["digest"]
+    check_error(run(host, profile, "uninstall", plugin_id, old, "delete-data"), "bundled_plugin")
+    check_error(run(host, profile, "install", faults, old, "in_process"), "bundled_plugin")
+    check_error(run(host, profile, "upgrade", faults, old, old), "bundled_plugin")
+    assert run(host, profile, "sync-bundled", root)["packages"][plugin_id] == "unchanged"
+    rejected = run(host, profile, "sync-bundled", root, env={**os.environ, "HPK_CSV_TRUSTED_BUNDLE": "zip-only"})
+    assert rejected["packages"][plugin_id] == "package_rejected", rejected
+    assert run(host, profile, "disable", plugin_id)["ok"]
+    data = installed_data(profile, plugin_id)
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "marker").touch()
+    edits = scratch / "bundled-settings.json"
+    edits.write_text('{"max_rows": 22}', encoding="utf-8")
+    revision = run(host, profile, "settings", plugin_id)["revision"]
+    assert run(host, profile, "set-settings", plugin_id, revision, edits)["ok"]
+
+    # A rebuild may change the payload without changing either the plugin ID or its version.
+    with (bundled / "plugin.json").open("a", encoding="utf-8") as output:
+        output.write("\n")
+    new = run(host, profile, "inspect", bundled)["digest"]
+    check_error(run(host, profile, "sync-package", bundled, old, "in_process"), "approval_mismatch")
+    worker.rename(scratch / "removed from distribution")
+    assert run(host, profile, "sync-bundled", root)["packages"][plugin_id] == "updated"
+    listing = run(host, profile, "list")
+    assert len(listing["plugins"]) == 2 and not plugin(listing, plugin_id)["enabled"]
+    assert plugin(listing, plugin_id)["digest"] == new != old
+    assert installed_data(profile, plugin_id) == data and (data / "marker").exists()
+    assert run(host, profile, "settings", plugin_id)["overrides"] == {"max_rows": 22}
+    assert not (data / "lifecycle.log").exists()
+    enabled, loaded, deferred = run(host, profile, commands=[
+        ("enable", plugin_id), ("check-plugin-context", plugin_id), ("sync-package", faults, old, "in_process"),
+    ])
+    assert enabled["ok"] and loaded["ok"] and deferred["result"] == "restart_required", deferred
+    assert plugin(run(host, profile, "list"), plugin_id)["digest"] == new
+    assert run(host, profile, "sync-package", faults, old, "in_process")["result"] == "updated"
+    check_error(run(host, profile, "remove-bundled", plugin_id, new), "approval_mismatch")
+    assert run(host, profile, "remove-bundled", plugin_id, old)["ok"] and (data / "marker").exists()
+
+    assert run(host, profile, "install", faults, old, "in_process")["ok"]
+    check_error(run(host, profile, "remove-bundled", plugin_id, old), "invalid_argument")
+    assert run(host, profile, "sync-bundled", root)["packages"][plugin_id] == "already_installed"
+    assert run(host, profile, "upgrade", faults, old, old)["result"] == "applied"
+    assert run(host, profile, "upgrade", bundled, old, new)["result"] == "applied"
+    stage_local_upgrade(host, profile, plugin_id, faults, new, old)
+    assert plugin(run(host, profile, "list"), plugin_id)["digest"] == old
 
 
 def verify_default_profile(host, scratch):
@@ -941,9 +1019,11 @@ def verify_settings_upgrade(host, faults, replacement, scratch):
         assert dict(declared["table"]["rows"]) == {"max_rows": "75", "flag": "true", "label": "自定义文案",
                                                   "style": "alternate"}, declared
         if mode == "in_process":
-            staged, saved = run(host, profile, commands=[
+            loaded, staged, saved = run(host, profile, commands=[
+                ("check-plugin-context", plugin_id),
                 ("upgrade", new_package, old, new), ("set-settings", plugin_id, saved["revision"], updated),
             ])
+            assert loaded["ok"], loaded
             assert staged["result"] == "restart_required" and saved["overrides"]["label"] == "重启前修改", staged
         else:
             failed = installed_data(profile, plugin_id) / "fail-upgrade"
@@ -1100,7 +1180,7 @@ def verify_upgrade(host, package, faults, replacement, scratch, valid):
     data.mkdir(parents=True)
     (data / "data-format").write_text("1", encoding="utf-8")
     (data / "fail-exporter").touch()
-    assert run(host, rejected, "upgrade", replacement, old, new)["result"] == "restart_required"
+    stage_local_upgrade(host, rejected, plugin_id, replacement, old, new)
     assert run(host, rejected, "check-pending-upgrade-events", plugin_id) == {
         "ok": True, "installed": old, "candidate": new, "restart_required": True,
         "failed_at_activation": False, "failed_at_factory": True,
@@ -1209,7 +1289,7 @@ def verify_interrupted_upgrade(host, faults, replacement, scratch):
                         process.kill()
                     process.communicate(timeout=15)
         else:
-            assert run(host, profile, "upgrade", replacement, old, new)["result"] == "restart_required"
+            stage_local_upgrade(host, profile, plugin_id, replacement, old, new)
             interrupted = subprocess.run([str(host), str(profile), "list"], capture_output=True, timeout=30)
             assert interrupted.returncode == 7, interrupted
 
@@ -1272,6 +1352,7 @@ def verify_interrupted_upgrade(host, faults, replacement, scratch):
 def verify(host, package, faults, worker_csv, replacement, scratch):
     assert run(host, scratch / "contract codecs", "check-contract-codecs") == {"ok": True}
     verify_default_profile(host, scratch)
+    verify_bundled(host, faults, worker_csv, scratch)
     profile = scratch / "profile"
     valid = scratch / "quoted cells.csv"
     valid.write_bytes('\ufeffname,city,note\r\n"Chen, Lin",上海,"first\r\nsecond ""line"""\r\n'.encode("utf-8"))

@@ -35,7 +35,10 @@ public:
 #endif
   ~Worker();
 
-  std::optional<std::uint32_t> Pid() const noexcept;
+  // A pipe can disconnect before the process monitor observes exit. Never advertise that session as active.
+  std::optional<std::uint32_t> ConnectedPid() const noexcept {
+    return transport_->Closed() ? std::nullopt : Pid();
+  }
   bool Connected() const noexcept;
   bool Available() const noexcept { return active_ && !shutting_down_; }
   void Activate(Deadline deadline, std::stop_token stop, bool started, bool wait_for_slot = true);
@@ -89,6 +92,7 @@ private:
     void* user = nullptr;
   };
 
+  std::optional<std::uint32_t> Pid() const noexcept;
   void StartMux();
   MuxTransport::ReadFn MakeReader();
   MuxTransport::WriteFn MakeWriter();

@@ -12,6 +12,7 @@
 #include <huxerui/pluginkit/detail/extension.h>
 #include <huxerui/pluginkit/detail/subscription.h>
 #include <huxerui/resource.h>
+#include <huxerui/state.h>
 
 #include <algorithm>
 #include <array>
@@ -164,7 +165,11 @@ inline constexpr char CppAbi[] = HPK_SDK_ABI
 
 inline const void* RuntimeIdentity() noexcept {
   try {
-    return &huxerui::detail::CurrentApplication();
+    // State binding resolves the live Runtime of the calling context, including isolated UiTest hosts.
+    // Only compare the Runtime address during activation. The probe never retains it or observes state.
+    huxerui::detail::StateCell<bool> probe(false);
+    huxerui::detail::BindStateLifetime(probe);
+    return probe.application.lock().get();
   } catch (...) {
     return nullptr;
   }

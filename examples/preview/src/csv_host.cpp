@@ -59,6 +59,8 @@ using csv_import::Importers;
 
 constexpr char CommandHelp[] =
     "inspect <package>, install <package> <digest> <in_process|worker_process> [status], list, "
+    "sync-bundled <directory>, sync-package <package> <digest> <in_process|worker_process> [status], "
+    "remove-bundled <id> <digest>, "
     "upgrade <package> <installed-digest> <approved-digest> [status], uninstall <id> <digest> [delete-data], "
     "settings <id> [locale], set-settings <id> <revision> <overrides-file>, "
     "enable <id>, disable <id>, status, import <file> [plugin-id] [timeout-ms], "
@@ -371,6 +373,7 @@ Json List(PluginManager& manager) {
   for (const auto& plugin : manager.ListPlugins()) {
     auto record = Describe(plugin.package);
     record["enabled"] = plugin.enabled;
+    record["origin"] = plugin.origin == PluginOrigin::Bundled ? "bundled" : "user";
     record["mode"] = plugin.mode == ExecutionMode::InProcess ? "in_process" : "worker_process";
     record["worker_pid"] = plugin.worker_pid ? Json(*plugin.worker_pid) : Json(nullptr);
     record["pending_upgrade"] = plugin.pending_upgrade ? Describe(*plugin.pending_upgrade) : Json(nullptr);
@@ -1447,6 +1450,17 @@ Task<Json> CheckSharedFailure(PluginManager& manager, const std::vector<std::str
   co_return Json{{"old_pid", old_pid}, {"new_pid", new_pid}, {"host_survived", true}};
 }
 
+std::string_view SyncStatus(BundledStatus status) {
+  switch (status) {
+    case BundledStatus::Installed: return "installed";
+    case BundledStatus::Updated: return "updated";
+    case BundledStatus::Unchanged: return "unchanged";
+    case BundledStatus::RestartRequired: return "restart_required";
+    case BundledStatus::Failed: return "failed";
+  }
+  throw Error(ErrorCode::PluginFailed, "Unexpected synchronization status");
+}
+
 Task<Json> Command(PluginManager& manager, const std::shared_ptr<PreviewImportStatus>& status,
              const std::vector<std::string>& args) {
   const auto& name = args.front();
@@ -1483,11 +1497,29 @@ Task<Json> Command(PluginManager& manager, const std::shared_ptr<PreviewImportSt
     }
     co_return result;
   }
-  if (name == "install" && (args.size() == 4 || (args.size() == 5 && args[4] == "status"))) {
+  if (name == "sync-bundled" && args.size() == 2) {
+    BundledOptions options;
+    options.modes = {ExecutionMode::InProcess, ExecutionMode::WorkerProcess};
+    auto packages = Json::object();
+    for (const auto& item : co_await manager.SyncBundledPackages(File(args[1]), options)) {
+      packages[item.plugin_id] = item.error ? ErrorName(*item.error) : SyncStatus(item.status);
+    }
+    co_return Json{{"packages", std::move(packages)}};
+  }
+  if (name == "remove-bundled" && args.size() == 3) {
+    co_await manager.RemoveBundledPackage(args[1], args[2]);
+    co_return Json::object();
+  }
+  if ((name == "install" || name == "sync-package") &&
+      (args.size() == 4 || (args.size() == 5 && args[4] == "status"))) {
     InstallOptions options;
     if (args[3] == "in_process") options.mode = ExecutionMode::InProcess;
     else if (args[3] != "worker_process") throw Error(ErrorCode::InvalidArgument, "Invalid execution mode");
     if (args.size() == 5) options.services.emplace_back(Contract<csv_import::ImportStatus>::Info.id);
+    if (name == "sync-package") {
+      const auto result = co_await manager.SyncBundledPackage(File(args[1]), ParseApproval(args[2]), std::move(options));
+      co_return Json{{"result", SyncStatus(result)}};
+    }
     co_await manager.InstallPackage(File(args[1]), ParseApproval(args[2]), std::move(options));
     co_return Json::object();
   }

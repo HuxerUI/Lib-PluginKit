@@ -40,6 +40,12 @@ public:
   MuxTransport(const MuxTransport&) = delete;
   MuxTransport& operator=(const MuxTransport&) = delete;
 
+  /// Reports closure as soon as the transport disconnects, before the peer process necessarily exits.
+  bool Closed() const noexcept {
+    std::lock_guard lock(mutex_);
+    return closed_;
+  }
+
   /// Queues a frame for transmission. Returns false if the transport is closed or draining.
   /// Throws ErrorCode::Busy if the normal-priority outbound queue exceeds its bounded capacity.
   bool Send(Frame frame, bool high_priority = false) {
@@ -217,7 +223,7 @@ private:
   InterruptFn interrupt_;
   FrameFn on_frame_;
   ClosedFn on_closed_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::condition_variable write_ready_;
   std::condition_variable done_ready_;
   std::deque<Frame> high_priority_;
