@@ -527,7 +527,9 @@ def verify_plugin_context(host, faults, fault_id, fault_digest, valid, scratch, 
 
     enabled, contexts = run(host, profile, commands=[("enable", fault_id), ("check-plugin-context", fault_id)])
     assert enabled["ok"] and contexts["first"] == expected + ["2", "2", "200000"], contexts
-    assert log.read_text().splitlines() == ["activate", "deactivate"] * 2
+    assert contexts["after_close"] == expected + ["2", "1", "200000"], contexts
+    lifecycle = log.read_text().splitlines()
+    assert lifecycle == ["activate", "deactivate"] * 2, (mode, lifecycle)
 
 
 def verify_mixed(host, package, worker_csv, faults, scratch, sample, valid):

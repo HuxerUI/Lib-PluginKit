@@ -1087,12 +1087,14 @@ Task<Json> CheckReceiverLifetime(PluginManager& manager, std::string plugin) {
 }
 
 Task<Json> CheckPluginContext(PluginManager& manager, std::string plugin, bool disable) {
+  constexpr std::size_t LiveColumn = 6;
   for (const auto& extension : manager.ListExtensions(Importers)) {
     if (extension.PluginId() != plugin) continue;
     auto second = manager.CreateExtension(Importers, extension);
     const auto context = [](auto& importer) -> Task<std::vector<std::string>> {
       auto result = co_await importer->Import(StringInput("context"), std::make_shared<PreviewProgress>());
-      if (!result.table || result.table->rows.size() != 1) {
+      if (!result.table || result.table->rows.size() != 1 || result.table->header.size() <= LiveColumn ||
+          result.table->header[LiveColumn] != "live" || result.table->rows.front().size() != result.table->header.size()) {
         throw Error(ErrorCode::PluginFailed, "Expected the fixture's plugin context");
       }
       co_return std::move(result.table->rows.front());
@@ -1109,7 +1111,7 @@ Task<Json> CheckPluginContext(PluginManager& manager, std::string plugin, bool d
     // Remote release is asynchronous. Query the surviving instance until it observes the destructor.
     auto remaining_context = co_await context(second);
     const auto deadline = std::chrono::steady_clock::now() + DefaultTimeout;
-    while (remaining_context.back() != "1" && std::chrono::steady_clock::now() < deadline) {
+    while (remaining_context[LiveColumn] != "1" && std::chrono::steady_clock::now() < deadline) {
       co_await Delay(std::chrono::milliseconds(1));
       remaining_context = co_await context(second);
     }
