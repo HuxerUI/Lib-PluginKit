@@ -108,10 +108,12 @@ def verify(device, packages, scratch, configuration):
     replies = device.run(("check-plugin-context", "example.csv-faults", "disable"),
                          ("settings", "example.csv-faults", "zh-Hans-CN"),
                          ("settings", "example.csv-faults", "en-US"),
+                         ("display", "example.csv-faults", "zh-Hans-CN"),
                          ("enable", "example.csv-faults"))
     assert all(reply["ok"] for reply in replies), replies
     assert replies[1]["schema"][0]["title"] == "最大行数", replies
     assert replies[2]["schema"][0]["title"] == "Maximum rows", replies
+    assert replies[3]["display"]["name"] == "CSV 工具" and replies[3]["display"]["icon"]["type"] == "vector", replies
 
     source = scratch / "large.ssv"
     row = b"a;" + b"x" * 1024 + b"\n"

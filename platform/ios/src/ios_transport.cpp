@@ -119,8 +119,8 @@ void WriteIOSRelease(const IOSRelease& release, const SocketStream& stream) {
     Codec<std::uint32_t>::Write(writer, factory.contract_version);
     writer.Text(factory.contract_fingerprint);
   }
-  writer.Array(release.settings_resources.size());
-  for (const auto& file : release.settings_resources) {
+  writer.Array(release.resources.size());
+  for (const auto& file : release.resources) {
     writer.Array(2);
     writer.Text(file.path);
     writer.Blob(file.bytes);
@@ -152,10 +152,10 @@ IOSRelease ReadIOSRelease(std::string_view bundle, const SocketStream& stream) {
   }
   const auto files = reader.Array();
   if (files > 4096) throw Error(ErrorCode::Protocol, "Too many iOS extension resource files");
-  release.settings_resources.reserve(files);
+  release.resources.reserve(files);
   for (std::size_t i = 0; i < files; ++i) {
     reader.Record(2);
-    release.settings_resources.push_back({reader.Text(), reader.Blob()});
+    release.resources.push_back({reader.Text(), reader.Blob()});
   }
   reader.Finish();
   // The system bundle identity is supplied by the host's monitor, never by the peer's manifest.

@@ -181,6 +181,9 @@ struct BundledResult {
 };
 #endif
 
+/// @brief Literal UTF-8 text or a package string reference declared in the manifest.
+using ManifestText = std::variant<std::string, StringResource>;
+
 namespace detail {
 struct ManifestParser;
 }
@@ -226,15 +229,12 @@ enum class SettingType {
   Enumeration, ///< Choice from a declared list of UTF-8 values.
 };
 
-/// @brief A literal label or a string resource in the declaring package.
-using SettingText = std::variant<std::string, StringResource>;
-
 /// @brief One choice in an enumeration setting.
 struct SettingOption {
   /// Stable value used in the profile and in plugin code.
   std::string value;
   /// Label shown in the host editor.
-  SettingText title;
+  ManifestText title;
 };
 
 /// @brief A validated manifest declaration used to build a setting editor.
@@ -244,9 +244,9 @@ struct SettingDefinition {
   /// Determines the editor, value type, and applicable constraints.
   SettingType type;
   /// Label shown in the host editor.
-  SettingText title;
+  ManifestText title;
   /// Additional text supplied by the plugin author, if any.
-  std::optional<SettingText> description;
+  std::optional<ManifestText> description;
   /// Effective value when the host has saved no override for this key.
   SettingValue default_value;
   /// Inclusive lower bound for an integer, if declared.
@@ -255,6 +255,127 @@ struct SettingDefinition {
   std::optional<std::int64_t> maximum;
   /// Choices in manifest order for an enumeration. Empty for other types.
   std::vector<SettingOption> options;
+};
+
+/// @brief Metadata, settings schema, and SHA-256 digest of a plugin release.
+///
+/// Directory packages hash plugin.json, the plugin library, and files under resources. Records are
+/// sorted by relative UTF-8 path. Each record contains the path with forward slashes,
+/// one NUL byte, and the 64 lowercase hexadecimal SHA-256 digits of the file's exact bytes.
+/// On iOS the digest binds the system bundle identifier to the release description supplied by the App Extension.
+struct PackageInfo {
+  /// Package identifier used as the catalog key.
+  std::string id;
+  /// Package version declared in the manifest.
+  std::string version;
+  /// Digest of the selected payload, also used to identify installed packages.
+  std::string digest;
+
+  /// Optional display name as declared. The stable catalog key remains id.
+  std::optional<ManifestText> name;
+  /// Optional description as declared, retaining any package string reference.
+  std::optional<ManifestText> description;
+  /// Image key in this package. Use PackageDisplayInfo to render it in the host.
+  std::optional<ImageResource> icon;
+
+  /// Execution modes advertised by the package for this target. InstallPackage() approves one of them.
+  std::vector<ExecutionMode> execution_modes;
+  /// Shared SDK and C++ build identity checked in-process, and in both Android execution modes.
+  std::string cpp_abi;
+
+  /// Factories in manifest order, up to HPK_MAX_EXTENSIONS. Several factories may implement the same point.
+  std::vector<ExtensionInfo> extensions;
+  /// Setting declarations in manifest order, retaining their literal labels or package string resource identities.
+  std::vector<SettingDefinition> settings_schema;
+};
+
+/// @brief Owned presentation of one package for a specific locale and display scale.
+///
+/// Values remain usable after inspection, upgrade, or removal. Refresh them when the UI configuration
+/// or the selected package changes. Treat this content as supplied by the plugin author.
+struct PackageDisplayInfo {
+  /// Localized name, falling back to the package ID when the manifest omits the name.
+  std::string name;
+  /// Localized description, if declared.
+  std::optional<std::string> description;
+  /// Resolved ImageAsset or VectorAsset ready for Image(), if declared.
+  std::optional<ImageVariant> icon;
+};
+
+/// @brief The host verifier's decision for one prepared package.
+struct PackageVerification {
+  /// True to allow the package to be approved and installed.
+  bool accepted;
+  /// Optional diagnostic to present with the decision.
+  std::string message;
+};
+
+/// @brief Read-only snapshot provided to a host verifier for the duration of the callback.
+struct PackageVerificationSource {
+  /// Parsed manifest and digest of the selected payload. Resource lookup follows verifier acceptance.
+  const PackageInfo& package;
+#if HPK_PLATFORM_IOS
+  /// System identity of the extension that supplied the inspected release description.
+  const SystemExtensionCandidate& system_extension;
+#else
+  /// Private copy of the directory package for the current ABI.
+  const File& directory;
+  /// Private copy of the exact ZIP bytes, if the source is a bundle.
+  const std::optional<File>& bundle;
+#endif
+};
+
+/// @brief Synchronous host trust policy over an inspected release.
+/// Called on a background thread outside the manager mutex. Calls can overlap.
+/// Keep captured state thread-safe and use snapshot paths only until the callback returns.
+using PackageVerifier = std::function<PackageVerification(const PackageVerificationSource&)>;
+
+/// @brief The selected payload and trust decision shown before package approval.
+struct PackageInspection {
+  /// Metadata for the current process ABI.
+  PackageInfo package;
+  /// Resolved from the inspected snapshot before temporary files are removed. Absent on rejection.
+  std::optional<PackageDisplayInfo> display;
+
+  /// The target selected for this process.
+  std::string target;
+#if !HPK_PLATFORM_IOS
+  /// Platforms and ABIs listed by the bundle. Empty for a directory source.
+  std::vector<std::string> bundle_targets;
+#endif
+
+  /// Host verifier decision, absent when no verifier was registered.
+  std::optional<PackageVerification> verification;
+  /// Exact snapshot to approve. Absent when verification rejects the package.
+  std::optional<PackageApproval> approval;
+};
+
+/// @brief Ownership recorded by the host's installation or synchronization operation.
+///
+/// The manager persists ownership in the profile. A package manifest cannot claim an existing ID
+/// or switch its owner. Profiles without an origin field treat the installation as User.
+enum class PluginOrigin {
+  User,    ///< Installed and upgraded through the ordinary user approval flow.
+  Bundled, ///< Shipped and updated by the host. Users can change settings and enablement.
+};
+
+/// @brief Snapshot of an installed plugin and its activation status.
+struct PluginInfo {
+  /// Metadata for the approved package snapshot.
+  PackageInfo package;
+  /// Installation ownership, independent of execution mode. Only the host can remove a bundled plugin.
+  PluginOrigin origin = PluginOrigin::User;
+
+  /// Persisted enablement flag.
+  bool enabled;
+  /// Execution mode selected at installation or by the most recent bundled sync.
+  ExecutionMode mode;
+  /// Process ID of a connected worker, if available. Empty for in-process plugins and iOS App Extensions.
+  /// Several Android packages can share a PID. Each activation belongs to one package and generation.
+  std::optional<std::uint32_t> worker_pid;
+
+  /// Replacement staged by UpgradePackage(). A deferred bundled sync leaves this field empty.
+  std::optional<PackageInfo> pending_upgrade;
 };
 
 /// @brief An owned view of the committed settings and the current activation's revision.
@@ -302,99 +423,6 @@ public:
 
 private:
   std::vector<SettingIssue> issues_;
-};
-
-/// @brief Metadata, settings schema, and SHA-256 digest of a plugin release.
-///
-/// Directory packages hash plugin.json, the plugin library, and files under resources. Records are
-/// sorted by relative UTF-8 path. Each record contains the path with forward slashes,
-/// one NUL byte, and the 64 lowercase hexadecimal SHA-256 digits of the file's exact bytes.
-/// On iOS the digest binds the system bundle identifier to the release description supplied by the App Extension.
-struct PackageInfo {
-  /// Package identifier used as the catalog key.
-  std::string id;
-  /// Package version declared in the manifest.
-  std::string version;
-  /// Digest of the selected payload, also used to identify installed packages.
-  std::string digest;
-  /// Factories in manifest order, up to HPK_MAX_EXTENSIONS. Several factories may implement the same point.
-  std::vector<ExtensionInfo> extensions;
-  /// Execution modes advertised by the package for this target. InstallPackage() approves one of them.
-  std::vector<ExecutionMode> execution_modes;
-  /// Shared SDK and C++ build identity checked in-process, and in both Android execution modes.
-  std::string cpp_abi;
-  /// Setting declarations in manifest order, retaining their literal labels or package string resource identities.
-  std::vector<SettingDefinition> settings_schema;
-};
-
-/// @brief The host verifier's decision for one prepared package.
-struct PackageVerification {
-  /// True to allow the package to be approved and installed.
-  bool accepted;
-  /// Optional diagnostic to present with the decision.
-  std::string message;
-};
-
-/// @brief Read-only snapshot provided to a host verifier for the duration of the callback.
-struct PackageVerificationSource {
-  /// Validated manifest and digest of the selected payload.
-  const PackageInfo& package;
-#if HPK_PLATFORM_IOS
-  /// System identity of the extension that supplied the inspected release description.
-  const SystemExtensionCandidate& system_extension;
-#else
-  /// Private copy of the directory package for the current ABI.
-  const File& directory;
-  /// Private copy of the exact ZIP bytes, if the source is a bundle.
-  const std::optional<File>& bundle;
-#endif
-};
-
-/// @brief Synchronous host trust policy over an inspected release.
-/// Called on a background thread outside the manager mutex. Calls can overlap.
-/// Keep captured state thread-safe and use snapshot paths only until the callback returns.
-using PackageVerifier = std::function<PackageVerification(const PackageVerificationSource&)>;
-
-/// @brief The selected payload and trust decision shown before package approval.
-struct PackageInspection {
-  /// Metadata for the current process ABI.
-  PackageInfo package;
-  /// The target selected for this process.
-  std::string target;
-#if !HPK_PLATFORM_IOS
-  /// Platforms and ABIs listed by the bundle. Empty for a directory source.
-  std::vector<std::string> bundle_targets;
-#endif
-  /// Host verifier decision, absent when no verifier was registered.
-  std::optional<PackageVerification> verification;
-  /// Exact snapshot to approve. Absent when verification rejects the package.
-  std::optional<PackageApproval> approval;
-};
-
-/// @brief Ownership recorded by the host's installation or synchronization operation.
-///
-/// The manager persists ownership in the profile. A package manifest cannot claim an existing ID
-/// or switch its owner. Profiles without an origin field treat the installation as User.
-enum class PluginOrigin {
-  User,    ///< Installed and upgraded through the ordinary user approval flow.
-  Bundled, ///< Shipped and updated by the host. Users can change settings and enablement.
-};
-
-/// @brief Snapshot of an installed plugin and its activation status.
-struct PluginInfo {
-  /// Metadata for the approved package snapshot.
-  PackageInfo package;
-  /// Persisted enablement flag.
-  bool enabled;
-  /// Execution mode selected at installation or by the most recent bundled sync.
-  ExecutionMode mode;
-  /// Process ID of a connected worker, if available. Empty for in-process plugins and iOS App Extensions.
-  /// Several Android packages can share a PID. Each activation belongs to one package and generation.
-  std::optional<std::uint32_t> worker_pid;
-  /// Replacement staged by UpgradePackage(). A deferred bundled sync leaves this field empty.
-  std::optional<PackageInfo> pending_upgrade;
-  /// Installation ownership, independent of execution mode. Only the host can remove a bundled plugin.
-  PluginOrigin origin = PluginOrigin::User;
 };
 
 /// @brief Catalog or runtime change reported by a plugin manager.
@@ -710,8 +738,10 @@ public:
 
   /// @brief Inspects the release advertised by a system extension before its plugin activation.
   /// @param source Candidate from ListSystemExtensions(). It must still be available when awaited.
-  /// @return The manifest, verifier decision, and approval for an accepted release.
-  Task<PackageInspection> InspectPackage(SystemExtensionCandidate source);
+  /// @param configuration Locale and display scale for the preview. Does not affect approval.
+  /// @return The manifest and verifier decision, plus display information and approval on acceptance.
+  /// @throws Error With InvalidPackage for an invalid resource reference or InvalidArgument for an invalid display scale.
+  Task<PackageInspection> InspectPackage(SystemExtensionCandidate source, ResourceConfiguration configuration = {});
 
   /// @brief Registers an approved system extension and its services in this profile.
   /// @param source The system candidate used for inspection.
@@ -727,10 +757,12 @@ public:
   /// @brief Inspects a local directory or bundle before any plugin code runs.
   /// @param source Local directory or ZIP bundle to snapshot when the Task runs. A bundle is recognized
   /// by its contents and can have any filename suffix.
-  /// @return Package metadata, selected target, verifier decision, and approval for accepted packages.
-  /// @throws Error With InvalidPackage for malformed packages or a missing target, Io for failed file
-  /// operations, or PayloadTooLarge when processing exceeds a package limit.
-  Task<PackageInspection> InspectPackage(File source);
+  /// @param configuration Locale and display scale for the preview. Does not affect approval.
+  /// @return Package metadata, selected target and verifier decision, plus display information and approval on acceptance.
+  /// @throws Error With InvalidPackage for malformed packages, missing targets or invalid resources,
+  /// InvalidArgument for an invalid display scale, Io for failed file operations, or PayloadTooLarge
+  /// when processing exceeds a package limit.
+  Task<PackageInspection> InspectPackage(File source, ResourceConfiguration configuration = {});
 
   /// @brief Installs the approved snapshot and enables it for future extension creation.
   ///
@@ -854,8 +886,22 @@ public:
 
   /// @brief Reads the installed catalog without activating plugins.
   /// @return Installed packages with ownership, enablement, execution mode, available worker PIDs and staged upgrades.
-  /// @see ListExtensions()
+  /// @see GetPackageDisplayInfo(), ListExtensions()
   std::vector<PluginInfo> ListPlugins() const;
+
+  /// @brief Resolves the current installed package's display information without activating it.
+  ///
+  /// Reads and verifies the private snapshot on a background thread. Disabled plugins are available.
+  /// A staged upgrade becomes visible only after it commits.
+  /// @param plugin_id Installed plugin identifier, copied before returning the lazy task.
+  /// @param configuration UI locale and display scale. Missing translations use SDK fallback.
+  /// @return Owned text and image assets, independent of the package directory.
+  /// @throws Error With NotFound for an unknown ID, Closed after shutdown, PackageChanged if the
+  /// snapshot changed, InvalidArgument for an invalid display scale, or InvalidPackage if a declared
+  /// resource cannot be resolved.
+  /// @see InspectPackage(), ListPlugins()
+  Task<PackageDisplayInfo> GetPackageDisplayInfo(std::string_view plugin_id,
+                                                ResourceConfiguration configuration = {}) const;
 
   /// @brief Reads the installed settings and resolves their display text from the plugin package.
   ///

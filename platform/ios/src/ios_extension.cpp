@@ -1,6 +1,7 @@
 #include "ios_transport.h"
 
 #include "digest.h"
+#include "package_resources.h"
 #include "plugin_settings.h"
 #include "windowless_runtime.h"
 #include "worker_server.h"
@@ -40,8 +41,12 @@ ExtensionBridge& Provider() {
   return bridge;
 }
 
-bool UsesSettingsResources(const std::vector<SettingDefinition>& schema) {
-  const auto resource = [](const SettingText& text) { return std::holds_alternative<StringResource>(text); };
+bool UsesPackageResources(const nlohmann::json& manifest) {
+  PackageInfo info;
+  ParsePackageDisplay(manifest, info);
+  const auto schema = ParseSettingsSchema(manifest);
+  const auto resource = [](const ManifestText& text) { return std::holds_alternative<StringResource>(text); };
+  if (info.icon || (info.name && resource(*info.name)) || (info.description && resource(*info.description))) return true;
   return std::ranges::any_of(schema, [&](const auto& setting) {
     return resource(setting.title) || (setting.description && resource(*setting.description)) ||
         std::ranges::any_of(setting.options, [&](const auto& option) { return resource(option.title); });
@@ -60,8 +65,7 @@ IOSRelease ReadBundledRelease(const fs::path& bundle, const fs::path& executable
   IOSRelease release;
   release.manifest = ReadFileBytes(bundle / "plugin.json", 64 * 1024);
   const auto manifest = nlohmann::json::parse(AsText(release.manifest));
-  const auto schema = ParseSettingsSchema(manifest);
-  const bool copy_resources = UsesSettingsResources(schema);
+  const bool copy_resources = UsesPackageResources(manifest);
   std::map<std::string, std::uint32_t, std::less<>> ordinals;
   for (const auto& factory : std::span(binding.extensions, binding.extension_count)) {
     if (!factory.point || !factory.contract_id || !factory.contract_fingerprint || !factory.create || !factory.invoke ||
@@ -89,11 +93,11 @@ IOSRelease ReadBundledRelease(const fs::path& bundle, const fs::path& executable
       if (copy_resources && relative.starts_with("resources/")) {
         auto bytes = ReadFileBytes(entry.path(), remaining);
         remaining -= bytes.size();
-        release.settings_resources.push_back({relative, std::move(bytes)});
+        release.resources.push_back({relative, std::move(bytes)});
       }
     }
   }
-  std::ranges::sort(release.settings_resources, {}, &IOSFile::path);
+  std::ranges::sort(release.resources, {}, &IOSFile::path);
   release.digest = ComputeSha256([&](auto update) {
     for (const auto& [path, hash] : hashes) {
       update(AsBytes(path));

@@ -58,7 +58,8 @@ using csv_import::Exporters;
 using csv_import::Importers;
 
 constexpr char CommandHelp[] =
-    "inspect <package>, install <package> <digest> <in_process|worker_process> [status], list, "
+    "inspect <package> [locale] [scale], display <id> [locale] [scale], "
+    "install <package> <digest> <in_process|worker_process> [status], list, "
     "sync-bundled <directory>, sync-package <package> <digest> <in_process|worker_process> [status], "
     "remove-bundled <id> <digest>, "
     "upgrade <package> <installed-digest> <approved-digest> [status], uninstall <id> <digest> [delete-data], "
@@ -297,7 +298,7 @@ AsyncOutputStream OpenStagedAsync(const std::shared_ptr<StagedOutput>& stage, st
       });
 }
 
-Json DescribeSettingText(const SettingText& text) {
+Json DescribeManifestText(const ManifestText& text) {
   if (const auto resource = std::get_if<huxerui::StringResource>(&text)) return {{"resource", resource->ToString()}};
   return std::get<std::string>(text);
 }
@@ -311,14 +312,14 @@ Json DescribeSettingsSchema(const std::vector<SettingDefinition>& schema) {
   auto described = Json::array();
   for (const auto& setting : schema) {
     Json entry{{"key", setting.key}, {"type", types.at(static_cast<std::size_t>(setting.type))},
-               {"title", DescribeSettingText(setting.title)}, {"default", DescribeSettingValue(setting.default_value)}};
-    if (setting.description) entry["description"] = DescribeSettingText(*setting.description);
+               {"title", DescribeManifestText(setting.title)}, {"default", DescribeSettingValue(setting.default_value)}};
+    if (setting.description) entry["description"] = DescribeManifestText(*setting.description);
     if (setting.minimum) entry["minimum"] = *setting.minimum;
     if (setting.maximum) entry["maximum"] = *setting.maximum;
     if (!setting.options.empty()) {
       auto options = Json::array();
       for (const auto& choice : setting.options) {
-        options.push_back({{"value", choice.value}, {"title", DescribeSettingText(choice.title)}});
+        options.push_back({{"value", choice.value}, {"title", DescribeManifestText(choice.title)}});
       }
       entry["options"] = std::move(options);
     }
@@ -364,8 +365,27 @@ Json Describe(const PackageInfo& package) {
     if (extension.metadata_json) entry["metadata"] = Json::parse(*extension.metadata_json);
     extensions.push_back(std::move(entry));
   }
-  return {{"id", package.id}, {"version", package.version}, {"digest", package.digest},
-          {"extensions", std::move(extensions)}, {"settings_schema", DescribeSettingsSchema(package.settings_schema)}};
+  Json result{{"id", package.id}, {"version", package.version}, {"digest", package.digest},
+              {"extensions", std::move(extensions)}, {"settings_schema", DescribeSettingsSchema(package.settings_schema)}};
+  if (package.name) result["name"] = DescribeManifestText(*package.name);
+  if (package.description) result["description"] = DescribeManifestText(*package.description);
+  if (package.icon) result["icon"] = {{"resource", package.icon->ToString()}};
+  return result;
+}
+
+Json DescribeDisplay(const PackageDisplayInfo& display) {
+  Json result{{"name", display.name}};
+  if (display.description) result["description"] = *display.description;
+  if (display.icon) {
+    if (const auto raster = std::get_if<huxerui::ImageAsset>(&*display.icon); raster && !raster->EncodedBytes().empty()) {
+      result["icon"] = {{"type", "raster"}, {"width", raster->PixelWidth()}, {"scale", raster->Scale()}};
+    } else if (const auto vector = std::get_if<huxerui::VectorAsset>(&*display.icon); vector && vector->HasValue()) {
+      result["icon"] = {{"type", "vector"}, {"width", vector->IntrinsicSize().width}};
+    } else {
+      throw Error(ErrorCode::InvalidPackage, "Expected an owned package icon");
+    }
+  }
+  return result;
 }
 
 Json List(PluginManager& manager) {
@@ -1482,9 +1502,17 @@ Task<Json> Command(PluginManager& manager, const std::shared_ptr<PreviewImportSt
   if (name == "status" && args.size() == 1) {
     co_return Json{{"last_imported_rows", status->rows ? Json(*status->rows) : Json(nullptr)}};
   }
-  if (name == "inspect" && args.size() == 2) {
-    const auto inspection = co_await manager.InspectPackage(File(args[1]));
+  if ((name == "inspect" || name == "display") && args.size() >= 2 && args.size() <= 4) {
+    huxerui::ResourceConfiguration configuration;
+    if (args.size() >= 3) configuration.locale = huxerui::Locale::FromLanguageTag(args[2]);
+    if (args.size() == 4) configuration.display_scale = std::stof(args[3]);
+    if (name == "display") {
+      const auto display = co_await manager.GetPackageDisplayInfo(args[1], configuration);
+      co_return Json{{"display", DescribeDisplay(display)}};
+    }
+    const auto inspection = co_await manager.InspectPackage(File(args[1]), configuration);
     auto result = Describe(inspection.package);
+    result["display"] = inspection.display ? DescribeDisplay(*inspection.display) : Json(nullptr);
     if (!inspection.bundle_targets.empty()) {
       result["target"] = inspection.target;
       result["bundle_targets"] = inspection.bundle_targets;

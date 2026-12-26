@@ -37,6 +37,7 @@ $CsvPackage = 'build/csv-plugin/packages/csv-importer/Release'
 $CsvInfo = & $CsvHost $CsvProfile inspect $CsvPackage | ConvertFrom-Json
 & $CsvHost $CsvProfile install $CsvPackage $CsvInfo.digest worker_process status
 & $CsvHost $CsvProfile list
+& $CsvHost $CsvProfile display example.csv zh-Hans-CN 2
 & $CsvHost $CsvProfile import examples/csv_import/sample.csv example.csv
 & $CsvHost $CsvProfile settings example.csv zh-Hans-CN
 ```
@@ -56,6 +57,7 @@ digest=$("$csv_host" "$csv_profile" inspect "$csv_package" |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
 "$csv_host" "$csv_profile" install "$csv_package" "$digest" worker_process status
 "$csv_host" "$csv_profile" list
+"$csv_host" "$csv_profile" display example.csv zh-Hans-CN 2
 "$csv_host" "$csv_profile" import examples/csv_import/sample.csv example.csv
 "$csv_host" "$csv_profile" settings example.csv zh-Hans-CN
 ```
@@ -64,6 +66,8 @@ Use `in_process` in the install command with a separate profile to try native ex
 
 | Command | Example behavior |
 | --- | --- |
+| `inspect <package> [locale] [scale]` | Preview the selected directory or bundle payload. The response includes the original resource keys and the resolved `display` for accepted packages. |
+| `display <plugin-id> [locale] [scale]` | Resolve the installed name, description and icon even while disabled. The CSV fixture uses SVG and its upgrade uses 1× and 2× PNG files. |
 | `round-trip <csv-file> <ssv-file> <plugin-id>` | Parse equivalent delimited inputs, export the table, and reimport the result. |
 | `convert <sync\|async> <ssv-file> <output-file> <plugin-id> [chunk-kib]` | Stream a conversion and publish the output after success. |
 | `convert-pair <sync\|async> <first-input> <first-output> <second-input> <second-output> <plugin-id>` | Use two inputs and two outputs in one call. The async variant also uses two callback objects. |

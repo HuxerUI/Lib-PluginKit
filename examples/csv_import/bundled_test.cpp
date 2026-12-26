@@ -27,6 +27,14 @@ Task<void> Verify(File directory, File profile, bool& done, std::exception_ptr& 
         throw std::runtime_error("Expected the bundled CSV plugin");
       }
       if (results.front().error) throw std::runtime_error(results.front().message);
+      const auto display = co_await manager.GetPackageDisplayInfo("example.csv");
+      const auto digest = manager.ListPlugins().front().package.digest;
+      const auto removed = co_await manager.RemoveBundledPackage("example.csv", digest);
+      if (removed != UninstallStatus::Removed || display.name != "CSV Tools" || !display.icon ||
+          !std::get<VectorAsset>(*display.icon).HasValue()) {
+        throw std::runtime_error("Expected an owned icon after removing the inactive package");
+      }
+      co_await manager.SyncBundledPackages(directory, options);
       auto importers = manager.CreateExtensions(csv_import::Importers, "example.csv");
       if (importers.size() != 2 || importers.front()->Delimiter() != ",") {
         throw std::runtime_error("Expected two in-process CSV importers");

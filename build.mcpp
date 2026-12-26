@@ -13,6 +13,7 @@ int main() {
     options.sources = {
         "src/manager.cpp",
         "src/extension.cpp",
+        "src/package_resources.cpp",
         "src/plugin_events.cpp",
         "src/plugin_settings.cpp",
         "src/worker_request.cpp",

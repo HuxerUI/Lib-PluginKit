@@ -155,14 +155,12 @@ Save this package declaration as `plugin.json.in`. Use one `extensions` entry pe
   "schema_version": 1,
   "id": "example.ascii-formatter",
   "version": "0.1.0",
+  "name": "ASCII Formatter",
   "target": "@package_target@",
   "execution_modes": ["in_process", "worker_process"],
   "cpp_abi": "@cpp_abi@",
   "extensions": [
-    {
-      "point": "example.text-formatters",
-      "metadata": {"name": "ASCII Formatter"}
-    }
+    {"point": "example.text-formatters"}
   ],
   "settings": [
     {
@@ -648,6 +646,42 @@ Host Task service, receiver callback, and marshaled synchronous host service imp
 
 For plugin resources, add `RESOURCE_ROOT resources RESOURCE_NAMESPACE ascii_strings` to `hpk_add_plugin()`. The helper uses HuxerUI to compile the resource directory and stages the complete compiled output as `resources/`. The plugin can use the generated keys with `context.Resources().GetString(...)`, `GetRawResource(...)`, or the image getters. PluginKit opens one resource resolver for the activation and retains it through `OnDeactivate`. [CSV resource build](examples/csv_import/plugin/CMakeLists.txt)
 
+### Show package details and icons
+
+Add any of these optional top-level fields to `plugin.json`. The host can show them before installation and while the plugin is disabled. Keep each extension's `metadata` for information specific to its extension point.
+
+```json
+{
+  "name": "ASCII Formatter",
+  "description": {"resource": "ascii_strings:strings/description"},
+  "icon": {"resource": "ascii_strings:images/formatter"}
+}
+```
+
+`name` and `description` accept literal text or a string resource. Put the default description in `resources/strings/common.properties` and a translation in `resources/strings-zh/common.properties`. Put the icon in `resources/images/formatter.svg` or supply raster variants such as `formatter.png` and `formatter@2x.png`. Use the logical key without the extension or scale suffix. The name falls back to the package ID. Missing descriptions and icons stay empty.
+
+Capture the effective configuration in the host UI and pass it into the query. The default is the SDK's default locale and 1× scale.
+
+```cpp
+const auto configuration = UseService<Resources>()->Configuration();
+
+// Before installation, use a directory, a bundle, or an iOS system candidate.
+const auto inspected = co_await plugins.InspectPackage(source, configuration);
+if (inspected.display) {
+    const auto& preview = *inspected.display;
+    std::clog << preview.name << " (" << inspected.package.id << ")\n";
+}
+
+// For an installed plugin, use the ID returned by ListPlugins().
+const auto display = co_await plugins.GetPackageDisplayInfo(plugin_id, configuration);
+```
+
+In the host View, use `Text(display.name)` and, when present, `Image(*display.icon).Fit(ImageFit::Contain)`. The returned `PackageDisplayInfo` owns its strings and resolved raster or vector asset, so it survives staging cleanup, upgrades and removal. Refresh it when the selected digest, locale or display scale changes. The installed query verifies the current snapshot on a background thread without activating the plugin. Pending upgrades become visible at commit.
+
+`PackageInfo` retains the original `ManifestText` and `ImageResource` declarations. A verifier rejection leaves both `display` and `approval` empty. Show the verified identity and approval details alongside author-supplied branding. Changing the preview configuration does not change the approval.
+
+Names must be nonblank single-line text up to 256 UTF-8 bytes. Descriptions allow up to 4096 UTF-8 bytes. Raster icons are limited to 4 MiB encoded and 2048 pixels per side. Compiled SVG icons allow up to 2048 logical units per side. HuxerUI checks raster metadata during lookup and decodes pixels later. On iOS, a reference in either display fields or settings includes the compiled resource directory in the extension release description. The entire message must fit the 8 MiB limit, with at most 4096 resource files.
+
 ### Declare settings and defaults
 
 Put optional settings in the top-level `settings` array in `plugin.json`. Each item needs a stable `key` using the same identifier syntax as a plugin ID, a `type`, a user-facing `title`, and a `default` that satisfies that setting's type and constraints. `description` is optional. The array order gives the host the display order.
@@ -669,7 +703,7 @@ Titles, descriptions, and option titles accept plain strings or a string resourc
 {"resource": "ascii_strings:strings/letter_case"}
 ```
 
-Add `letter_case = Letter case` to `resources/strings/default.properties` and `letter_case = 字母大小写` to `resources/strings/zh.properties`, then build and package the resources. Inspection, installation, and upgrades validate references using the SDK's default configuration. The host calls `GetSettings(plugin_id, locale)` with the current UI locale to resolve the labels. HuxerUI supplies the fallback text when a translation is missing. Refresh the snapshot when the UI locale changes. Disabled plugins also expose their schema and text.
+Add `letter_case = Letter case` to `resources/strings/common.properties` and `letter_case = 字母大小写` to `resources/strings-zh/common.properties`, then build and package the resources. Inspection, installation, and upgrades validate references using the SDK's default configuration. The host calls `GetSettings(plugin_id, locale)` with the current UI locale to resolve the labels. HuxerUI supplies the fallback text when a translation is missing. Refresh the snapshot when the UI locale changes. Disabled plugins also expose their schema and text.
 
 ### Read, save, and apply values
 

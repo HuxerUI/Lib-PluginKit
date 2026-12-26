@@ -42,8 +42,10 @@ export namespace huxerui::pluginkit {
     using huxerui::pluginkit::GetInvocationStopToken;
     using huxerui::pluginkit::GetService;
     using huxerui::pluginkit::InstallOptions;
+    using huxerui::pluginkit::ManifestText;
     using huxerui::pluginkit::MaxPayload;
     using huxerui::pluginkit::PackageApproval;
+    using huxerui::pluginkit::PackageDisplayInfo;
     using huxerui::pluginkit::PackageInfo;
     using huxerui::pluginkit::PackageInspection;
     using huxerui::pluginkit::PackageVerification;
@@ -72,7 +74,6 @@ export namespace huxerui::pluginkit {
     using huxerui::pluginkit::SettingIssue;
     using huxerui::pluginkit::SettingIssueKind;
     using huxerui::pluginkit::SettingOption;
-    using huxerui::pluginkit::SettingText;
     using huxerui::pluginkit::SettingType;
     using huxerui::pluginkit::SettingValue;
     using huxerui::pluginkit::SettingValues;

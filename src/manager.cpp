@@ -1,5 +1,6 @@
 #include "digest.h"
 #include "extension.h"
+#include "package_resources.h"
 #include "package_staging.h"
 #if HPK_PLATFORM_IOS
 #include "ios_transport.h"
@@ -79,9 +80,11 @@ PackageInfo ManifestParser::Parse(const Json& manifest, std::string digest, std:
         manifest.at("target").get_ref<const std::string&>() != target) {
       throw Error(ErrorCode::InvalidPackage, "The package schema or target is unsupported");
     }
-    PackageInfo info{
-        manifest.at("id").get<std::string>(), manifest.at("version").get<std::string>(), std::move(digest),
-        {}, {}, manifest.at("cpp_abi").get<std::string>(), {}};
+    PackageInfo info;
+    info.id = manifest.at("id").get<std::string>();
+    info.version = manifest.at("version").get<std::string>();
+    info.digest = std::move(digest);
+    info.cpp_abi = manifest.at("cpp_abi").get<std::string>();
     if (!IsId(info.id) || !IsId(info.version)) throw Error(ErrorCode::InvalidPackage, "Invalid plugin identity");
     if (manifest.contains("provides")) {
       throw Error(ErrorCode::InvalidPackage, "Extension contracts come from the host SDK");
@@ -121,6 +124,7 @@ PackageInfo ManifestParser::Parse(const Json& manifest, std::string digest, std:
         (info.cpp_abi.empty() || info.cpp_abi.size() > 256 || info.cpp_abi.find('\0') != std::string::npos)) {
       throw Error(ErrorCode::InvalidPackage, "Missing or invalid in-process ABI identity");
     }
+    ParsePackageDisplay(manifest, info);
     info.settings_schema = ParseSettingsSchema(manifest);
     return info;
   } catch (const Json::exception& error) {
@@ -146,7 +150,6 @@ void RequireManagedDirectory(const fs::path& directory, ErrorCode code = ErrorCo
 #endif
 }
 
-#if !HPK_PLATFORM_IOS
 // Validate each directory before descending, since a Windows junction can appear as a directory.
 std::vector<fs::path> ResourceFiles(const fs::path& directory) {
   const auto resources = directory / "resources";
@@ -170,6 +173,53 @@ std::vector<fs::path> ResourceFiles(const fs::path& directory) {
   return files;
 }
 
+// The iOS host retains only the manifest and forwarded resources. Its local integrity check
+// covers those files separately from the release digest supplied through the system bridge.
+std::string SnapshotDigest(const fs::path& directory, const std::vector<fs::path>& resources,
+                           std::span<const std::byte> manifest_bytes, std::string_view module_name = {},
+                           std::span<const std::byte> module_bytes = {}) {
+  std::map<std::string, std::string> hashes;
+  hashes.emplace("plugin.json", Sha256(manifest_bytes));
+  if (!module_name.empty()) {
+    // A display query needs the approved hash, without retaining a copy of the native library.
+    hashes.emplace(module_name, module_bytes.empty() ? Sha256File(directory / module_name) : Sha256(module_bytes));
+  }
+  for (const auto& relative : resources) {
+    const auto name = relative.generic_u8string();
+    const std::string path(name.begin(), name.end());
+    if (!IsUtf8(path) || path.find_first_of("\\:") != std::string::npos) {
+      throw Error(ErrorCode::InvalidPackage, "Invalid UTF-8 resource path in the plugin package");
+    }
+    hashes.emplace(path, Sha256File(directory / relative));
+  }
+
+  // Hash the exact bytes and UTF-8 paths in order, independent of directory enumeration order.
+  return ComputeSha256([&](const auto& update) {
+    // Each record has a NUL-terminated path followed by the fixed-width hash of the exact file bytes.
+    for (const auto& [path, hash] : hashes) {
+      update(AsBytes(path));
+      update(AsBytes(std::string_view("\0", 1)));
+      update(AsBytes(hash));
+    }
+  });
+}
+
+PackageInfo ReadDisplayManifest(const fs::path& directory, const std::string& digest,
+                                std::string_view expected_snapshot) try {
+  RequireManagedDirectory(directory.parent_path());
+  RequireManagedDirectory(directory);
+  const auto manifest = ReadFileBytes(directory / "plugin.json", MaxManifest);
+  if (SnapshotDigest(directory, ResourceFiles(directory), manifest, ModuleName) != expected_snapshot) {
+    throw Error(ErrorCode::PackageChanged, "The installed package differs from the approved snapshot");
+  }
+  return ManifestParser::Parse(ParseJson(manifest, MaxManifestDepth, ErrorCode::PackageChanged), digest);
+} catch (const std::bad_alloc&) {
+  throw;
+} catch (const std::exception& error) {
+  throw Error(ErrorCode::PackageChanged, "Cannot verify the installed package: " + std::string(error.what()));
+}
+
+#if !HPK_PLATFORM_IOS
 struct Package {
   Bytes manifest_bytes;
   Bytes module_bytes;
@@ -194,27 +244,7 @@ Package ReadPackage(const fs::path& directory, std::string_view target = Package
   auto module_bytes = ReadFileBytes(module_file.get(), MaxModule);
   if (module_bytes.empty()) throw Error(ErrorCode::InvalidPackage, std::string(module_name) + " is empty");
   auto resources = ResourceFiles(directory);
-  std::map<std::string, std::string> hashes;
-  hashes.emplace("plugin.json", Sha256(manifest_bytes));
-  hashes.emplace(module_name, Sha256(module_bytes));
-  for (const auto& relative : resources) {
-    const auto name = relative.generic_u8string();
-    const std::string path(name.begin(), name.end());
-    if (!IsUtf8(path) || path.find_first_of("\\:") != std::string::npos) {
-      throw Error(ErrorCode::InvalidPackage, "Invalid UTF-8 resource path in the plugin package");
-    }
-    hashes.emplace(path, Sha256File(directory / relative));
-  }
-
-  // Hash the exact bytes and UTF-8 paths in order, independent of directory enumeration order.
-  const auto digest = ComputeSha256([&](const auto& update) {
-    // Each record has a NUL-terminated path followed by the fixed-width hash of the exact file bytes.
-    for (const auto& [path, hash] : hashes) {
-      update(AsBytes(path));
-      update(AsBytes(std::string_view("\0", 1)));
-      update(AsBytes(hash));
-    }
-  });
+  const auto digest = SnapshotDigest(directory, resources, manifest_bytes, module_name, module_bytes);
   auto manifest = ParseJson(manifest_bytes, MaxManifestDepth, ErrorCode::InvalidPackage);
   auto info = ManifestParser::Parse(manifest, digest, target);
   return {std::move(manifest_bytes), std::move(module_bytes), std::move(module_file), std::move(manifest),
@@ -225,15 +255,9 @@ Package ReadPackage(const fs::path& directory, std::string_view target = Package
   throw Error(ErrorCode::Io, "Cannot read plugin package: " + std::string(error.what()));
 }
 
-Package ReadPackageForApproval(const fs::path& directory, std::string_view target = PackageTarget) {
-  auto package = ReadPackage(directory, target);
-  ValidateSettingsResources(package.info.settings_schema, File(PathText(directory / "resources")));
-  return package;
-}
-
 Package ReadBundleTarget(const fs::path& staging, const BundleIndex& index, std::string_view target) {
   const auto directory = staging / BundleTargetPath(target);
-  auto payload = ReadPackageForApproval(directory, target);
+  auto payload = ReadPackage(directory, target);
   if (payload.info.digest != index.targets.at(std::string(target)) ||
       payload.info.id != index.id || payload.info.version != index.version) {
     throw Error(ErrorCode::InvalidPackage, "The payload for " + std::string(target) + " does not match bundle.json");
@@ -255,7 +279,7 @@ Package StagePackage(const Package& package, const fs::path& directory, std::str
     fs::create_directories(output.parent_path());
     CopyRegularFile(package.directory / relative, output);
   }
-  auto staged = ReadPackageForApproval(directory, target);
+  auto staged = ReadPackage(directory, target);
   if (staged.info.digest != package.info.digest) {
     throw Error(ErrorCode::ApprovalMismatch, "The package contents changed while staging the approved snapshot");
   }
@@ -317,6 +341,7 @@ struct Package {
   PackageInfo info;
   fs::path directory;
   std::string system_extension;
+  std::string snapshot_digest;
   std::vector<ExpectedExtension> factories;
 };
 
@@ -345,19 +370,19 @@ PreparedPackage PreparePackage(const fs::path& profile, const SystemExtensionCan
   const auto& directory = staging->Path();
   WriteAtomicFile(directory / "plugin.json", release.manifest);
   std::set<std::string, std::less<>> paths;
-  for (const auto& resource : release.settings_resources) {
+  for (const auto& resource : release.resources) {
     const fs::path relative(std::u8string(resource.path.begin(), resource.path.end()));
     if (!resource.path.starts_with("resources/") || resource.path.find_first_of("\\:") != std::string::npos ||
         resource.path.find('\0') != std::string::npos || resource.path.find("//") != std::string::npos ||
         relative.filename().empty() || std::ranges::any_of(relative, [](const auto& part) { return part == "." || part == ".."; }) ||
         !paths.emplace(resource.path).second) {
-      throw Error(ErrorCode::InvalidPackage, "Invalid settings resource path supplied by the system extension");
+      throw Error(ErrorCode::InvalidPackage, "Invalid resource path supplied by the system extension");
     }
     const auto output = directory / relative;
     fs::create_directories(output.parent_path());
     WriteAtomicFile(output, resource.bytes);
   }
-  ValidateSettingsResources(info.settings_schema, File(PathText(directory / "resources")));
+  const auto snapshot = SnapshotDigest(directory, ResourceFiles(directory), release.manifest);
 
   std::optional<PackageVerification> verification;
   if (verifier) {
@@ -370,7 +395,7 @@ PreparedPackage PreparePackage(const fs::path& profile, const SystemExtensionCan
     }
   }
   Package package{std::move(manifest), std::move(info), directory, std::string(source.BundleIdentifier()),
-                  std::move(release.factories)};
+                  snapshot, std::move(release.factories)};
   return {std::move(staging), std::move(package), std::move(approval), std::move(verification)};
 } catch (const Json::exception& error) {
   throw Error(ErrorCode::InvalidPackage, "Cannot parse system extension metadata: " + std::string(error.what()));
@@ -379,12 +404,80 @@ PreparedPackage PreparePackage(const fs::path& profile, const SystemExtensionCan
 }
 #endif
 
+PackageDisplayInfo CheckResources(const Package& package, const ResourceConfiguration& configuration = {}) {
+  return ValidatePackageResources(package.info, File(PathText(package.directory / "resources")), configuration);
+}
+
+PackageInspection InspectPrepared(PreparedPackage& prepared, const ResourceConfiguration& configuration) {
+  // The verifier sees the declarations first. Never resolve presentation assets from a rejected payload.
+  PackageInspection result;
+  if (!prepared.verification || prepared.verification->accepted) {
+    result.display = CheckResources(prepared.package, configuration);
+    result.approval = std::move(prepared.approval);
+  }
+  result.package = std::move(prepared.package.info);
+  result.target = PackageTarget;
+  result.verification = std::move(prepared.verification);
+#if !HPK_PLATFORM_IOS
+  if (prepared.bundle) {
+    for (const auto& [target, digest] : prepared.bundle->index.targets) result.bundle_targets.push_back(target);
+  }
+#endif
+  return result;
+}
+
 void RequireAccepted(const PreparedPackage& prepared) {
   if (prepared.verification && !prepared.verification->accepted) {
     const auto& reason = prepared.verification->message;
     throw Error(ErrorCode::PackageRejected, reason.empty() ? "The host rejected the plugin package" : reason);
   }
 }
+
+// Resolve on the preparation thread before retiring the active plugin. Leave a verifier rejection
+// for the upgrade path to report against the candidate's identity.
+PreparedPackage ValidateReplacement(PreparedPackage prepared) {
+  if (!prepared.verification || prepared.verification->accepted) CheckResources(prepared.package);
+  return prepared;
+}
+
+} // namespace
+
+#if !HPK_PLATFORM_IOS
+std::string detail::ReadPackageTarget(const fs::path& directory) try {
+  RequireManagedDirectory(directory, ErrorCode::InvalidPackage);
+  const auto json = ParseJson(ReadFileBytes(directory / "plugin.json", MaxManifest), MaxManifestDepth,
+                              ErrorCode::InvalidPackage);
+  auto target = json.at("target").get<std::string>();
+  if (std::ranges::find(PackageTargets, target) == PackageTargets.end()) {
+    throw Error(ErrorCode::InvalidPackage, "Unsupported package target: " + target);
+  }
+  return target;
+} catch (const Json::exception& error) {
+  throw Error(ErrorCode::InvalidPackage, "Cannot read the package target: " + std::string(error.what()));
+}
+
+PackageInfo detail::InspectPackageForTarget(const fs::path& directory, std::string_view target) {
+  auto package = ReadPackage(directory, target);
+  CheckResources(package);
+  return std::move(package.info);
+}
+
+PackageInfo detail::InspectBundleTarget(const fs::path& staging, const BundleIndex& index, std::string_view target) {
+  auto package = ReadBundleTarget(staging, index, target);
+  CheckResources(package);
+  return std::move(package.info);
+}
+
+PackageInfo detail::StagePackageForTarget(const fs::path& source, const fs::path& destination,
+                                         std::string_view target) {
+  fs::create_directories(destination);
+  auto package = StagePackage(ReadPackage(source, target), destination, target);
+  CheckResources(package);
+  return std::move(package.info);
+}
+#endif
+
+namespace {
 
 #if HPK_PLATFORM_IOS
 struct ApprovedOptions {
@@ -409,13 +502,10 @@ struct Installed {
   SavedSettings overrides;
 #if HPK_PLATFORM_IOS
   std::string system_extension;
+  std::string snapshot_digest;
 #endif
   PluginOrigin origin = PluginOrigin::User;
 };
-
-Bytes EncodeEffectiveSettings(const Installed& installed) {
-  return Encode<void>(EffectiveSettings(installed.info.settings_schema, installed.overrides));
-}
 
 struct PendingUpgrade {
   Installed target;
@@ -438,6 +528,10 @@ struct Profile {
   std::map<std::string, RetainedData, std::less<>> retained_data;
   std::set<std::string, std::less<>> discarded_data;
 };
+
+Bytes EncodeEffectiveSettings(const Installed& installed) {
+  return Encode<void>(EffectiveSettings(installed.info.settings_schema, installed.overrides));
+}
 
 std::string DefaultDataName(std::string_view id) { return "plugin-" + std::string(id) + ".data"; }
 
@@ -476,11 +570,13 @@ Installed ReadInstalled(const Json& entry) {
   }
 #if HPK_PLATFORM_IOS
   auto system = entry.at("system_extension").get<std::string>();
-  if (system.empty() || system.find('\0') != std::string::npos || approval.mode != ExecutionMode::WorkerProcess) {
+  auto snapshot = entry.at("snapshot_digest").get<std::string>();
+  if (!IsDigest(snapshot) || system.empty() || system.find('\0') != std::string::npos ||
+      approval.mode != ExecutionMode::WorkerProcess) {
     throw Error(ErrorCode::Io, "Invalid system extension identity in the profile");
   }
   return {std::move(info), std::move(manifest), entry.at("enabled").get<bool>(), std::move(approval), std::move(data),
-          std::move(revision), std::move(overrides), std::move(system)};
+          std::move(revision), std::move(overrides), std::move(system), std::move(snapshot)};
 #else
   const auto origin = entry.value("origin", "user");
   if (origin != "user" && origin != "bundled") throw Error(ErrorCode::Io, "Invalid installation origin");
@@ -495,6 +591,7 @@ Json DescribeInstalled(const Installed& plugin) {
           {"settings", {{"revision", plugin.settings_revision}, {"overrides", DescribeSavedSettings(plugin.overrides)}}}};
 #if HPK_PLATFORM_IOS
   result["system_extension"] = plugin.system_extension;
+  result["snapshot_digest"] = plugin.snapshot_digest;
 #else
   result["origin"] = plugin.origin == PluginOrigin::Bundled ? "bundled" : "user";
 #endif
@@ -726,10 +823,10 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
 
   std::shared_ptr<const PackageVerifier> GetVerifier() const;
 #if HPK_PLATFORM_IOS
-  Task<PackageInspection> Inspect(SystemExtensionCandidate source);
+  Task<PackageInspection> Inspect(SystemExtensionCandidate source, ResourceConfiguration configuration);
   void ValidateSystemFactories(const Package& package) const;
 #else
-  Task<PackageInspection> Inspect(File source);
+  Task<PackageInspection> Inspect(File source, ResourceConfiguration configuration);
 #endif
   InstallResult Install(PreparedPackage& prepared, ApprovedOptions options, PluginOrigin origin = PluginOrigin::User,
                         std::span<const ExecutionMode> modes = {});
@@ -755,6 +852,7 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
   Task<void> ChangeLocalEnabled(const std::string& id, bool enabled);
   void ChangeWorkerEnabled(const std::string& id, bool enabled, std::stop_token stop);
   PluginInfo DescribePlugin(const Installed& installed) const;
+  PackageDisplayInfo ReadDisplay(const std::string& id, const ResourceConfiguration& configuration);
   Task<void> SetSettings(std::string id, std::string expected_revision, SettingValues overrides);
 
   PluginStartup Startup(const Installed& installed) const;
@@ -821,6 +919,12 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
     Change& operator=(const Change&) = delete;
   };
 
+  struct RetiredWorker {
+    std::string id;
+    std::shared_ptr<Worker> worker;
+    std::string data;
+  };
+
   fs::path PackageDirectory(std::string_view digest) const { return profile / "packages" / std::string(digest); }
   fs::path PendingBundle(std::string_view digest) const { return profile / "pending-bundles" / std::string(digest); }
   fs::path DataDirectory(std::string_view name) const { return profile / "data" / std::string(name); }
@@ -856,11 +960,8 @@ struct PluginManager::Impl : std::enable_shared_from_this<PluginManager::Impl> {
   std::shared_ptr<const PackageVerifier> verifier;
   // Zero is an exclusive package change. A positive value counts in-flight enablement changes.
   std::map<std::string, std::size_t, std::less<>> changes;
-  struct RetiredWorker {
-    std::string id;
-    std::shared_ptr<Worker> worker;
-    std::string data;
-  };
+  // Display queries pin only the bytes they read, so an upgrade can still publish another digest.
+  std::multiset<std::string, std::less<>> package_readers;
   std::map<std::string, RetiredWorker, std::less<>> retired_workers;
   std::map<std::string, RegisteredContract, std::less<>> points;
   std::map<std::string, RegisteredService, std::less<>> services;
@@ -897,7 +998,8 @@ void PluginManager::Impl::CleanupFiles() {
   RemoveUnusedDirectories(profile / "packages", packages,
       [&](const fs::path& path, std::string_view name) {
         if (name.starts_with("staging-") && IsDigest(name.substr(8))) return true;
-        return IsDigest(name) && !retired_workers.contains(name) && !IsInProcessModuleMapped(path / ModuleName);
+        return IsDigest(name) && !package_readers.contains(name) && !retired_workers.contains(name) &&
+            !IsInProcessModuleMapped(path / ModuleName);
       });
   RequireManagedDirectory(profile / "pending-bundles");
   RemoveUnusedDirectories(profile / "pending-bundles", bundles,
@@ -1089,24 +1191,24 @@ std::vector<SystemExtensionCandidate> PluginManager::ListSystemExtensions() cons
   return result;
 }
 
-Task<PackageInspection> PluginManager::InspectPackage(SystemExtensionCandidate source) {
-  return RunManagement<PackageInspection>(impl_, [source = std::move(source)](Impl& impl) mutable {
-    return impl.Inspect(std::move(source));
+Task<PackageInspection> PluginManager::InspectPackage(SystemExtensionCandidate source, ResourceConfiguration configuration) {
+  return RunManagement<PackageInspection>(impl_, [source = std::move(source), configuration = std::move(configuration)]
+                                          (Impl& impl) mutable {
+    return impl.Inspect(std::move(source), std::move(configuration));
   });
 }
 
-Task<PackageInspection> PluginManager::Impl::Inspect(SystemExtensionCandidate source) {
+Task<PackageInspection> PluginManager::Impl::Inspect(SystemExtensionCandidate source, ResourceConfiguration configuration) {
   auto policy = GetVerifier();
   co_return co_await RunTransport([self = shared_from_this(), source = std::move(source),
-                                   policy = std::move(policy)](std::stop_token stop) {
+                                 configuration = std::move(configuration), policy = std::move(policy)]
+                                 (std::stop_token stop) {
     auto prepared = PreparePackage(self->profile, source, policy, stop);
     {
       std::lock_guard lock(self->mutex);
       self->ValidateSystemFactories(prepared.package);
     }
-    PackageInspection result{std::move(prepared.package.info), PackageTarget, std::move(prepared.verification), {}};
-    if (!result.verification || result.verification->accepted) result.approval = std::move(prepared.approval);
-    return result;
+    return InspectPrepared(prepared, configuration);
   });
 }
 
@@ -1137,52 +1239,21 @@ void PluginManager::Impl::ValidateSystemFactories(const Package& package) const 
   }
 }
 #else
-Task<PackageInspection> PluginManager::InspectPackage(File source) {
-  return RunManagement<PackageInspection>(impl_, [source = std::move(source)](Impl& impl) mutable {
-    return impl.Inspect(std::move(source));
+Task<PackageInspection> PluginManager::InspectPackage(File source, ResourceConfiguration configuration) {
+  return RunManagement<PackageInspection>(impl_, [source = std::move(source), configuration = std::move(configuration)]
+                                          (Impl& impl) mutable {
+    return impl.Inspect(std::move(source), std::move(configuration));
   });
 }
 
-Task<PackageInspection> PluginManager::Impl::Inspect(File source) {
+Task<PackageInspection> PluginManager::Impl::Inspect(File source, ResourceConfiguration configuration) {
   auto policy = GetVerifier();
   co_return co_await RunTransport([self = shared_from_this(), source = std::move(source),
-                                   policy = std::move(policy)](std::stop_token) {
+                                 configuration = std::move(configuration), policy = std::move(policy)]
+                                 (std::stop_token) {
     auto prepared = PreparePackage(self->profile, source, policy);
-    PackageInspection result{std::move(prepared.package.info), PackageTarget, {},
-                             std::move(prepared.verification), {}};
-    if (prepared.bundle) {
-      for (const auto& [target, digest] : prepared.bundle->index.targets) result.bundle_targets.push_back(target);
-    }
-    if (!result.verification || result.verification->accepted) result.approval = std::move(prepared.approval);
-    return result;
+    return InspectPrepared(prepared, configuration);
   });
-}
-
-std::string detail::ReadPackageTarget(const fs::path& directory) try {
-  RequireManagedDirectory(directory, ErrorCode::InvalidPackage);
-  const auto json = ParseJson(ReadFileBytes(directory / "plugin.json", MaxManifest), MaxManifestDepth,
-                              ErrorCode::InvalidPackage);
-  auto target = json.at("target").get<std::string>();
-  if (std::ranges::find(PackageTargets, target) == PackageTargets.end()) {
-    throw Error(ErrorCode::InvalidPackage, "Unsupported package target: " + target);
-  }
-  return target;
-} catch (const Json::exception& error) {
-  throw Error(ErrorCode::InvalidPackage, "Cannot read the package target: " + std::string(error.what()));
-}
-
-PackageInfo detail::InspectPackageForTarget(const fs::path& directory, std::string_view target) {
-  return ReadPackageForApproval(directory, target).info;
-}
-
-PackageInfo detail::InspectBundleTarget(const fs::path& staging, const BundleIndex& index, std::string_view target) {
-  return ReadBundleTarget(staging, index, target).info;
-}
-
-PackageInfo detail::StagePackageForTarget(const fs::path& source, const fs::path& destination,
-                                         std::string_view target) {
-  fs::create_directories(destination);
-  return StagePackage(ReadPackage(source, target), destination, target).info;
 }
 
 Task<void> PluginManager::InstallPackage(File source, PackageApproval approval, InstallOptions options) {
@@ -1202,6 +1273,8 @@ InstallResult PluginManager::Impl::Install(PreparedPackage& prepared, ApprovedOp
                                           std::span<const ExecutionMode> modes) {
   RequireAccepted(prepared);
   auto& package = prepared.package;
+  // A directory sync without a verifier defers staging and validation until the payload changes.
+  if (prepared.staging) CheckResources(package);
 #if !HPK_PLATFORM_IOS
   package.module_file.reset();
 #endif
@@ -1276,6 +1349,7 @@ InstallResult PluginManager::Impl::Install(PreparedPackage& prepared, ApprovedOp
     // StorePackage moves its input into the profile. Keep the host's distribution directory intact.
     prepared.staging = std::make_unique<PackageStaging>(profile, "incoming-");
     package = StagePackage(package, prepared.staging->Path());
+    CheckResources(package);
     package.module_file.reset();
   }
 #endif
@@ -1298,7 +1372,7 @@ InstallResult PluginManager::Impl::Install(PreparedPackage& prepared, ApprovedOp
     Installed entry{std::move(package.info), std::move(package.manifest), true, std::move(options),
                     std::move(data), NewToken(), std::move(overrides)
 #if HPK_PLATFORM_IOS
-                    , std::move(package.system_extension)
+                    , std::move(package.system_extension), std::move(package.snapshot_digest)
 #endif
     };
     entry.origin = origin;
@@ -1354,7 +1428,7 @@ void PluginManager::Impl::StorePackage(const Package& package) try {
   RequireManagedDirectory(destination);
 #if !HPK_PLATFORM_IOS
   try {
-    if (ReadPackageForApproval(destination).info.digest == package.info.digest) return;
+    if (ReadPackage(destination).info.digest == package.info.digest) return;
   } catch (const Error&) {
     // Restore the approved bytes if a previous write left an incomplete snapshot.
   }
@@ -1363,12 +1437,15 @@ void PluginManager::Impl::StorePackage(const Package& package) try {
   }
   fs::create_directories(destination.parent_path());
   // Recheck the private payload after the verifier, then publish it without a second copy.
-  if (ReadPackageForApproval(package.directory).info.digest != package.info.digest) {
+  if (ReadPackage(package.directory).info.digest != package.info.digest) {
     throw Error(ErrorCode::ApprovalMismatch, "The prepared payload changed before installation");
   }
 #else
   fs::create_directories(destination.parent_path());
 #endif
+  if (package_readers.contains(package.info.digest)) {
+    throw Error(ErrorCode::Busy, "Cannot replace a package snapshot while its resources are being read");
+  }
   fs::remove_all(destination);
   fs::rename(package.directory, destination);
 } catch (const fs::filesystem_error& error) {
@@ -1443,7 +1520,7 @@ Task<UpgradeStatus> PluginManager::Impl::Upgrade(SystemExtensionCandidate source
   auto policy = GetVerifier();
   auto prepared = co_await RunTransport([self = shared_from_this(), source = std::move(source),
                                         policy = std::move(policy), approved = approval.replacement](std::stop_token stop) {
-    return PreparePackage(self->profile, source, policy, stop, &approved);
+    return ValidateReplacement(PreparePackage(self->profile, source, policy, stop, &approved));
   });
   RequireAccepted(prepared);
   const auto id = prepared.package.info.id;
@@ -1467,7 +1544,7 @@ Task<UpgradeStatus> PluginManager::Impl::Upgrade(SystemExtensionCandidate source
     ValidateSystemFactories(prepared.package);
     replacement.emplace(Installed{prepared.package.info, prepared.package.manifest, current.enabled, std::move(options),
                                    current.data, NewToken(), RetainOverrides(prepared.package.info.settings_schema,
-                                   current.overrides), current.system_extension});
+                                   current.overrides), current.system_extension, prepared.package.snapshot_digest});
     startup = Startup(*replacement);
     startup.settings = EncodeEffectiveSettings(*replacement);
     granted = ApprovedServices(*replacement);
@@ -1529,7 +1606,7 @@ Task<UpgradeStatus> PluginManager::Impl::Upgrade(File source, UpgradeApproval ap
   auto policy = GetVerifier();
   auto prepared = co_await RunTransport([self = shared_from_this(), source = std::move(source),
                                         policy = std::move(policy), approved = approval.replacement](std::stop_token) {
-    return PreparePackage(self->profile, source, policy, &approved);
+    return ValidateReplacement(PreparePackage(self->profile, source, policy, &approved));
   });
   auto id = prepared.package.info.id;
   co_return co_await ApplyUpgrade(std::move(id), std::move(prepared), std::move(approval));
@@ -1655,6 +1732,7 @@ Task<UpgradeStatus> PluginManager::Impl::ApplyUpgrade(std::string id, std::optio
         const PackageApproval approved{digest, bundle_digest};
         auto prepared = PreparePackage(self->profile, File(PathText(path)), policy, &approved);
         RequireAccepted(prepared);
+        CheckResources(prepared.package);
       }
       return self->VerifyPackage(digest);
     });
@@ -2008,10 +2086,52 @@ std::vector<PluginInfo> PluginManager::ListPlugins() const {
 PluginInfo PluginManager::Impl::DescribePlugin(const Installed& plugin) const {
   const auto worker = workers.find(plugin.info.id);
   const auto upgrade = profile_state.upgrades.find(plugin.info.id);
-  return {plugin.info, plugin.enabled, plugin.approval.mode,
+  return {plugin.info, plugin.origin, plugin.enabled, plugin.approval.mode,
           worker == workers.end() ? std::nullopt : worker->second->ConnectedPid(),
-          upgrade == profile_state.upgrades.end() ? std::nullopt : std::optional(upgrade->second.target.info),
-          plugin.origin};
+          upgrade == profile_state.upgrades.end() ? std::nullopt : std::optional(upgrade->second.target.info)};
+}
+
+Task<PackageDisplayInfo> PluginManager::GetPackageDisplayInfo(std::string_view plugin_id,
+                                                            ResourceConfiguration configuration) const {
+  return RunTransport([self = impl_, id = std::string(plugin_id), configuration = std::move(configuration)]
+                      (std::stop_token) {
+    return self->ReadDisplay(id, configuration);
+  });
+}
+
+PackageDisplayInfo PluginManager::Impl::ReadDisplay(const std::string& id, const ResourceConfiguration& configuration) {
+  std::unique_lock lock(mutex);
+  const auto& installed = RequireInstalled(id);
+  const auto digest = installed.info.digest;
+#if HPK_PLATFORM_IOS
+  const auto snapshot = installed.snapshot_digest;
+#else
+  const auto& snapshot = digest;
+#endif
+  const auto reader = package_readers.insert(digest);
+  lock.unlock();
+
+  // The SDK can open files lazily. Keep the directory stable until every asset owns its contents.
+  PackageDisplayInfo result;
+  std::exception_ptr failure;
+  try {
+    const auto directory = PackageDirectory(digest);
+    const auto info = ReadDisplayManifest(directory, digest, snapshot);
+    result = ResolvePackageDisplayInfo(info, File(PathText(directory / "resources")), configuration);
+  } catch (...) {
+    failure = std::current_exception();
+  }
+
+  lock.lock();
+  package_readers.erase(reader);
+  const auto current = profile_state.plugins.find(id);
+  if (current == profile_state.plugins.end() || current->second.info.digest != digest) {
+    CleanupFilesAfterCommit();
+    throw Error(ErrorCode::PackageChanged, "The installed package changed while reading its display information");
+  }
+  if (closed) throw Error(ErrorCode::Closed, "The plugin manager is closed");
+  if (failure) std::rethrow_exception(failure);
+  return result;
 }
 
 SettingsSnapshot PluginManager::GetSettings(std::string_view plugin_id, const Locale& locale) const {

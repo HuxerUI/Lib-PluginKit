@@ -21,7 +21,8 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PluginKit.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PluginKitHostTool.cmake")
 
-set(kit_sources src/manager.cpp src/extension.cpp src/plugin_events.cpp src/plugin_settings.cpp src/worker_request.cpp)
+set(kit_sources src/manager.cpp src/extension.cpp src/package_resources.cpp src/plugin_events.cpp
+    src/plugin_settings.cpp src/worker_request.cpp)
 if (NOT IOS)
     list(APPEND kit_sources src/package_bundle.cpp)
 endif ()

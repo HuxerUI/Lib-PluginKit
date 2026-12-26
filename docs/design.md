@@ -92,7 +92,7 @@ The broader lifecycle design includes logging and lifetime cancellation. Kit tra
 
 ## Packages, discovery, and resolution
 
-A local directory package contains `plugin.json`, one library for the selected target, and optionally the HuxerUI resource compiler's output under `resources/`. The manifest identifies the plugin and release, available execution modes, C++ ABI identity, extension factories, and optional settings declarations. The manager enumerates the resource files and hashes their relative paths and exact contents alongside the manifest and library. Installation verifies those files in a staging directory before publishing the approved snapshot. Archive extraction belongs to the caller. The broader package design includes publisher signatures, target variants, dependencies, and requested capabilities.
+A local directory package contains `plugin.json`, one library for the selected target, and optionally the HuxerUI resource compiler's output under `resources/`. The manifest identifies the plugin and release, available execution modes, C++ ABI identity, extension factories, optional display fields and settings. The manager enumerates the resource files and hashes their relative paths and exact contents alongside the manifest and library. For a bundle the manager extracts the selected target into private staging. Installation verifies those files before publishing the approved snapshot.
 
 The CSV example publishes two importers and one exporter in the same package.
 
@@ -101,6 +101,9 @@ The CSV example publishes two importers and one exporter in the same package.
   "schema_version": 1,
   "id": "example.csv",
   "version": "0.1.0",
+  "name": {"resource": "csv_resources:strings/plugin_name"},
+  "description": {"resource": "csv_resources:strings/plugin_description"},
+  "icon": {"resource": "csv_resources:images/table"},
   "target": "windows-x86_64-msvc",
   "execution_modes": ["in_process", "worker_process"],
   "cpp_abi": "release-0.4.0:msvc=145:iterators=0:dynamic-crt",
@@ -113,6 +116,8 @@ The CSV example publishes two importers and one exporter in the same package.
 ```
 
 The manifest parser assigns each factory a zero-based ordinal within its point. Discovery, instance creation, and factory validation use the same point and ordinal. The manifest may interleave points differently from the export table. A host can select an inspected entry once the exact package is installed and enabled. Optional metadata must be a JSON object. Package inspection and candidate discovery expose its UTF-8 JSON text and preserve its values after the profile is reopened. An omitted object yields no text. An empty object yields `"{}"`. The host parses the text and defines the meanings of its keys, such as the CSV preview's file suffix array.
+
+The package name and description use the same `ManifestText` literals and string references as settings. The icon is an `ImageResource`. After verifier acceptance, inspection checks the default resources and resolves a `PackageDisplayInfo` for the requested configuration before dropping staging. The catalog keeps the declarations. `GetPackageDisplayInfo` pins the committed snapshot while verifying its files and resolving assets. If the package is removed or replaced during that read, the query fails with `PackageChanged`. Returned assets are independent of the snapshot. On iOS the host verifies its retained manifest and resources against a local snapshot digest while approval remains bound to the complete system extension release description.
 
 At installation the manager checks that every point is registered and supports the selected mode. Before running `OnActivate`, the loader checks the full table of declared factories against the plugin's exports and compares each exported contract ID, version, and fingerprint with the host point's registered contract. The SDK generates this identity for remote interfaces.
 

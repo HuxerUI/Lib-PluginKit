@@ -1,5 +1,6 @@
 #include "plugin_settings.h"
 #include "digest.h"
+#include "package_resources.h"
 
 #include <nlohmann/json.hpp>
 
@@ -76,25 +77,6 @@ std::optional<SettingIssueKind> ValueIssue(const SettingDefinition& definition, 
   return std::nullopt;
 }
 
-SettingText ParseText(const Json& value, std::string_view field) {
-  if (value.is_string()) return value.get<std::string>();
-  if (!value.is_object() || value.size() != 1 || !value.contains("resource") || !value.at("resource").is_string()) {
-    InvalidField(field, "Expected literal text or an object containing a string resource reference");
-  }
-  const std::string_view reference = value.at("resource").get_ref<const std::string&>();
-  const auto separator = reference.find(':');
-  constexpr std::string_view prefix = "strings/";
-  const auto key = separator == std::string_view::npos ? std::string_view{} : reference.substr(separator + 1);
-  if (separator == 0 || !key.starts_with(prefix) || key == prefix) {
-    InvalidField(field, "Expected a resource identity in the form namespace:strings/key");
-  }
-  try {
-    return StringResource(reference.substr(0, separator), key);
-  } catch (const std::invalid_argument& error) {
-    InvalidField(field, "Invalid string resource " + std::string(reference) + ": " + error.what());
-  }
-}
-
 std::vector<SettingOption> ParseOptions(const Json& options, const std::string& field) {
   if (!options.is_array() || options.empty()) InvalidField(field, "Expected a nonempty list of choices");
   std::set<std::string, std::less<>> values;
@@ -108,35 +90,9 @@ std::vector<SettingOption> ParseOptions(const Json& options, const std::string& 
     }
     auto value = option.at("value").get<std::string>();
     if (!values.insert(value).second) InvalidField(path + ".value", "Duplicate choice value");
-    result.push_back({std::move(value), ParseText(option.at("title"), path + ".title")});
+    result.push_back({std::move(value), ParseManifestText(option.at("title"), path + ".title")});
   }
   return result;
-}
-
-template<class Schema, class Visit>
-void VisitSettingTexts(Schema& schema, Visit visit) {
-  for (auto& setting : schema) {
-    const auto field = "settings." + setting.key;
-    visit(setting.title, field + ".title");
-    if (setting.description) visit(*setting.description, field + ".description");
-    for (std::size_t i = 0; i < setting.options.size(); ++i) {
-      visit(setting.options[i].title, field + ".options[" + std::to_string(i) + "].title");
-    }
-  }
-}
-
-std::optional<std::string> ResolveText(const SettingText& text, std::string_view field, const File& directory,
-                                      const ResourceConfiguration& configuration, std::optional<Resources>& resources) {
-  const auto resource = std::get_if<StringResource>(&text);
-  if (!resource) return std::nullopt;
-  try {
-    if (!resources) resources.emplace(Resources::OpenPackage(directory));
-    return resources->GetString(*resource, configuration);
-  } catch (const std::bad_alloc&) {
-    throw;
-  } catch (const std::exception& error) {
-    InvalidField(field, "Cannot resolve string resource " + resource->ToString() + ": " + error.what());
-  }
 }
 
 } // namespace
@@ -158,12 +114,12 @@ std::vector<SettingDefinition> ParseSettingsSchema(const Json& manifest) {
     auto key = entry.at("key").get<std::string>();
     if (!IsId(key) || !keys.insert(key).second) InvalidField(field + ".key", "Invalid or duplicate setting key");
     const auto type = ParseType(entry.at("type").get_ref<const std::string&>(), field + ".type");
-    SettingDefinition definition{std::move(key), type, ParseText(entry.at("title"), field + ".title"), {},
+    SettingDefinition definition{std::move(key), type, ParseManifestText(entry.at("title"), field + ".title"), {},
                                  ParseValue(entry.at("default"), field + ".default"), {}, {}, {}};
     for (const auto& [name, value] : entry.items()) {
       if (name == "key" || name == "type" || name == "title" || name == "default") continue;
       const auto path = field + '.' + name;
-      if (name == "description") definition.description = ParseText(value, path);
+      if (name == "description") definition.description = ParseManifestText(value, path);
       else if (name == "minimum" && type == SettingType::Integer) definition.minimum = ParseInteger(value, path);
       else if (name == "maximum" && type == SettingType::Integer) definition.maximum = ParseInteger(value, path);
       else if (name == "options" && type == SettingType::Enumeration) definition.options = ParseOptions(value, path);
@@ -176,24 +132,6 @@ std::vector<SettingDefinition> ParseSettingsSchema(const Json& manifest) {
     result.push_back(std::move(definition));
   }
   return result;
-}
-
-void ValidateSettingsResources(const std::vector<SettingDefinition>& schema, const File& directory) {
-  std::optional<Resources> resources;
-  const ResourceConfiguration defaults;
-  VisitSettingTexts(schema, [&](const SettingText& text, std::string_view field) {
-    (void)ResolveText(text, field, directory, defaults, resources);
-  });
-}
-
-std::vector<SettingDefinition> ResolveSettingsSchema(std::vector<SettingDefinition> schema, const File& directory,
-                                                     const Locale& locale) {
-  std::optional<Resources> resources;
-  const ResourceConfiguration configuration{locale};
-  VisitSettingTexts(schema, [&](SettingText& text, std::string_view field) {
-    if (auto value = ResolveText(text, field, directory, configuration, resources)) text = std::move(*value);
-  });
-  return schema;
 }
 
 SavedSettings ReadSavedSettings(const Json& json) {

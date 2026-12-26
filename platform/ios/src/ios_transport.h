@@ -20,7 +20,7 @@ struct IOSRelease {
   std::string digest;
   Bytes manifest;
   std::vector<ExpectedExtension> factories;
-  std::vector<IOSFile> settings_resources;
+  std::vector<IOSFile> resources;
 };
 
 struct IOSChannels {

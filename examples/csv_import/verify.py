@@ -247,6 +247,9 @@ def verify_bundle(host, hpk, package, faults, replacement, scratch):
 
     preview = run(host, profile, "inspect", source)
     merged_preview = run(host, profile, "inspect", rebundled)
+    localized = run(host, profile, "inspect", source, "zh-Hans-CN")
+    assert localized["display"]["name"] == "CSV 工具" and localized["approval"] == preview["approval"], localized
+    assert preview["display"] == merged_preview["display"] == run(host, profile, "inspect", package)["display"]
     assert merged_preview["digest"] == preview["digest"] and merged_preview["bundle_targets"] == preview["bundle_targets"]
     approval = preview["approval"]
     payload_digest = preview["digest"]
@@ -271,6 +274,7 @@ def verify_bundle(host, hpk, package, faults, replacement, scratch):
     check_error(run(host, profile, "install", source, approval, "worker_process"), "approval_mismatch")
     untrusted = run(host, profile, "inspect", source, env=env)
     assert not untrusted["verification"]["accepted"] and untrusted["approval"] is None, untrusted
+    assert untrusted["display"] is None and untrusted["icon"] == preview["icon"], untrusted
     changed = run(host, profile, "inspect", source)
     check_error(run(host, shipped, "sync-package", source, changed["approval"], "worker_process", env=env),
                 "package_rejected")
@@ -864,20 +868,25 @@ def verify_reopened_profile(host, package, worker_csv, scratch, sample):
         assert status["last_imported_rows"] == 2 and log.read_text().splitlines() == lifecycle * 2, status
 
 
-def verify_package_resources(host, package, scratch, sample, module_name):
+def package_digest(source):
+    module = {"linux": "plugin.so", "darwin": "plugin.dylib", "win32": "plugin.dll"}[sys.platform]
+    files = [source / "plugin.json", source / module]
+    files.extend(path for path in (source / "resources").rglob("*") if path.is_file())
+    expected = hashlib.sha256()
+    for path in sorted(files, key=lambda path: path.relative_to(source).as_posix().encode("utf-8")):
+        expected.update(path.relative_to(source).as_posix().encode("utf-8") + b"\0")
+        expected.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii"))
+    return expected.hexdigest()
+
+
+def verify_package_resources(host, package, scratch, sample):
     source = scratch / "resource package"
     shutil.copytree(package, source)
     profile = scratch / "resource profile"
     payload = next((source / "resources").rglob("cell-limit.txt"))
     relative = payload.relative_to(source)
     info = run(host, profile, "inspect", source)
-    files = [source / "plugin.json", source / module_name]
-    files.extend(path for path in (source / "resources").rglob("*") if path.is_file())
-    expected = hashlib.sha256()
-    for path in sorted(files, key=lambda path: path.relative_to(source).as_posix().encode("utf-8")):
-        expected.update(path.relative_to(source).as_posix().encode("utf-8") + b"\0")
-        expected.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii"))
-    assert info["digest"] == expected.hexdigest(), info
+    assert info["digest"] == package_digest(source), info
 
     original = payload.read_bytes()
     payload.write_bytes(b"40\n")
@@ -895,6 +904,7 @@ def verify_package_resources(host, package, scratch, sample, module_name):
         assert run(host, profile, "install", source, info["digest"], mode, "status")["ok"]
         installed = profile / "packages" / info["digest"] / relative
         installed.write_bytes(b"40\n")
+        check_error(run(host, profile, "display", info["id"]), "package_changed")
         check_error(run(host, profile, "import", sample, info["id"]), "package_changed")
         installed.unlink()
         check_error(run(host, profile, "import", sample, info["id"]), "package_changed")
@@ -905,6 +915,60 @@ def verify_package_resources(host, package, scratch, sample, module_name):
         assert run(host, profile, "install", source, info["digest"], mode, "status")["ok"]
         assert installed.read_bytes() == original and not abandoned.exists() and not incomplete.exists()
         assert run(host, profile, "import", sample, info["id"])["table"] is not None
+
+
+def verify_display(host, faults, scratch):
+    source = shutil.copytree(faults, scratch / "display package")
+    profile = scratch / "display profile"
+    info = run(host, profile, "inspect", source)
+    plugin_id = info["id"]
+    english = {"name": "CSV Tools", "description": "Import and export delimited tables.",
+               "icon": {"type": "vector", "width": 32}}
+    chinese = {**english, "name": "CSV 工具", "description": "导入和导出分隔符表格。"}
+    assert info["display"] == english and not list(profile.glob("incoming-*")), info
+    assert info["name"] == {"resource": "csv_resources:strings/plugin_name"}
+    assert info["icon"] == {"resource": "csv_resources:images/table"}
+    assert run(host, profile, "inspect", source, "zh-CN")["display"] == chinese
+    for mode in ("worker_process", "in_process"):
+        profile = scratch / f"display {mode}"
+        assert run(host, profile, "install", source, info["digest"], mode)["ok"]
+        localized, catalog, disabled, fallback = run(host, profile, commands=[
+            ("display", plugin_id, "zh-Hans-CN"), ("list",), ("disable", plugin_id), ("display", plugin_id, "fr-CA"),
+        ])
+        assert localized["display"] == chinese and disabled["ok"] and fallback["display"] == english
+        assert run(host, profile, "display", plugin_id, "zh")["display"] == chinese
+        entry = plugin(catalog, plugin_id)
+        assert entry["worker_pid"] is None and all(entry[k] == info[k] for k in ("name", "description", "icon"))
+        assert not (installed_data(profile, plugin_id) / "lifecycle.log").exists()
+        check_error(run(host, profile, "display", plugin_id, "en", 0), "invalid_argument")
+
+    path = source / "plugin.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for field, value in (("name", "  "), ("description", "x" * 4097), ("icon", "images/table.svg"),
+                         ("icon", {"resource": "csv_resources:strings/plugin_name"}),
+                         ("icon", {"resource": "csv_resources:images/../table"}),
+                         ("name", {"resource": "csv_resources:strings/missing"}),
+                         ("icon", {"resource": "csv_resources:images/missing"})):
+        path.write_text(json.dumps({**manifest, field: value}), encoding="utf-8")
+        check_error(run(host, profile, "inspect", source), "invalid_package")
+    rejected = run(host, profile, "inspect", source, env={**os.environ, "HPK_CSV_TRUSTED_BUNDLE": "zip-only"})
+    assert not rejected["verification"]["accepted"] and rejected["display"] is None, rejected
+    invalid = package_digest(source)
+    check_error(run(host, profile, "upgrade", source, info["digest"], invalid), "invalid_package")
+    check_error(run(host, scratch / "invalid icon", "install", source, invalid, "worker_process"), "invalid_package")
+    assert run(host, profile, "display", plugin_id)["display"] == english
+
+    for key in ("name", "description", "settings"):
+        del manifest[key]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert run(host, profile, "inspect", source)["display"] == {"name": plugin_id, "icon": english["icon"]}
+    del manifest["icon"]
+    shutil.rmtree(source / "resources")
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert run(host, profile, "inspect", source)["display"] == {"name": plugin_id}
+    manifest.update(name="CSV", description="Plain text")
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert run(host, profile, "inspect", source)["display"] == {"name": "CSV", "description": "Plain text"}
 
 
 def verify_settings(host, package, scratch, sample):
@@ -964,8 +1028,10 @@ def verify_settings(host, package, scratch, sample):
     manifest["settings"][0]["title"]["resource"] = "csv_resources:strings/missing"
     manifest["version"] = "0.2.0"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    for command in (("inspect", missing), ("install", missing, info["digest"], "worker_process"),
-                    ("upgrade", missing, info["digest"], info["digest"])):
+    # Use the exact fixture digest so approval succeeds and the resource check runs.
+    invalid = package_digest(missing)
+    for command in (("inspect", missing), ("install", missing, invalid, "worker_process"),
+                    ("upgrade", missing, info["digest"], invalid)):
         bad = run(host, profile, *command)
         check_error(bad, "invalid_package")
         assert "settings.max_rows.title" in bad["message"] and "csv_resources:strings/missing" in bad["message"], bad
@@ -998,6 +1064,7 @@ def verify_settings_upgrade(host, faults, replacement, scratch):
     inspect = scratch / "settings upgrade inspection"
     old_info = run(host, inspect, "inspect", old_package)
     new_info = run(host, inspect, "inspect", new_package)
+    assert new_info["display"]["icon"] == {"type": "raster", "width": 32, "scale": 1}, new_info
     plugin_id = old_info["id"]
     old = old_info["digest"]
     new = new_info["digest"]
@@ -1019,21 +1086,28 @@ def verify_settings_upgrade(host, faults, replacement, scratch):
         assert dict(declared["table"]["rows"]) == {"max_rows": "75", "flag": "true", "label": "自定义文案",
                                                   "style": "alternate"}, declared
         if mode == "in_process":
-            loaded, staged, saved = run(host, profile, commands=[
+            loaded, staged, pending, saved = run(host, profile, commands=[
                 ("check-plugin-context", plugin_id),
-                ("upgrade", new_package, old, new), ("set-settings", plugin_id, saved["revision"], updated),
+                ("upgrade", new_package, old, new), ("display", plugin_id),
+                ("set-settings", plugin_id, saved["revision"], updated),
             ])
             assert loaded["ok"], loaded
+            assert pending["display"] == old_info["display"], pending
             assert staged["result"] == "restart_required" and saved["overrides"]["label"] == "重启前修改", staged
         else:
             failed = installed_data(profile, plugin_id) / "fail-upgrade"
             failed.touch()
             check_error(run(host, profile, "upgrade", new_package, old, new), "plugin_failed")
+            assert run(host, profile, "display", plugin_id)["display"] == old_info["display"]
             persisted = run(host, profile, "settings", plugin_id)
             assert persisted["overrides"] == values and persisted["revision"] == saved["revision"], persisted
             failed.unlink()
             assert run(host, profile, "upgrade", new_package, old, new)["result"] == "applied"
-        imported, migrated = run(host, profile, commands=[("import", request, plugin_id), ("settings", plugin_id)])
+        imported, migrated, display = run(host, profile, commands=[
+            ("import", request, plugin_id), ("settings", plugin_id), ("display", plugin_id, "en", 2),
+        ])
+        assert display["display"]["name"] == "CSV Tools Plus"
+        assert display["display"]["icon"] == {"type": "raster", "width": 64, "scale": 2}, display
         label = saved["overrides"]["label"]
         assert migrated["overrides"] == {"flag": True, "label": label}, migrated
         assert migrated["effective"] == {"max_rows": 20, "flag": True, "label": label, "style": "new"}, migrated
@@ -1376,6 +1450,7 @@ def verify(host, package, faults, worker_csv, replacement, scratch):
     service_wait.write_bytes(b"status-wait")
     sample = Path(__file__).with_name("sample.csv").resolve()
 
+    verify_display(host, faults, scratch)
     verify_settings(host, package, scratch, sample)
     verify_settings_upgrade(host, faults, replacement, scratch)
 
@@ -1501,7 +1576,7 @@ def verify(host, package, faults, worker_csv, replacement, scratch):
     verify_streams(host, package, worker_csv, faults, scratch)
     verify_factory_table(host, package, scratch, valid)
     verify_reopened_profile(host, package, worker_csv, scratch, sample)
-    verify_package_resources(host, package, scratch, sample, module_name)
+    verify_package_resources(host, package, scratch, sample)
     verify_suffix_metadata(host, package, scratch, sample)
     verify_local_lifetime(host, faults, fault_digest, fault_id, scratch, valid)
     assert run(host, scratch / "in-process-only profile", "check-disable-during-create", package) == {
