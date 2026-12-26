@@ -761,17 +761,15 @@ Frame Worker::Request(Frame request, Deadline deadline, std::stop_token stop, bo
         throw Error(ErrorCode::DeadlineExceeded, "The plugin worker exceeded the request deadline");
       }
 
-      // Non-invoke commands (Activate, Create, Shutdown) or already-closing generation retire the worker.
-      {
-        std::lock_guard state_lock(state_mutex_);
-        pending_requests_.erase(pending->call);
-      }
-      slots_ready_.notify_all();
+      // Shutdown wakes waiters before the worker drains. Keep sent requests registered so HandleReply
+      // can match late replies (including Close) until FailAllRequests clears the remaining entries.
       if (user_cancelled) {
-        if (activate) run_->ActivationFailed(PluginFailureStage::Activate,
-            std::make_exception_ptr(Error(ErrorCode::Cancelled, "The call was cancelled")));
-        else run_->BeginStop(PluginStopReason::Cancelled);
-        Stop();
+        if (!closing_gen) {
+          if (activate) run_->ActivationFailed(PluginFailureStage::Activate,
+              std::make_exception_ptr(Error(ErrorCode::Cancelled, "The call was cancelled")));
+          else run_->BeginStop(PluginStopReason::Cancelled);
+          Stop();
+        }
         throw Error(ErrorCode::Cancelled, "The call was cancelled");
       }
       if (timed_out) {
