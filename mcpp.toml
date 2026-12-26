@@ -1,0 +1,69 @@
+[package]
+namespace   = "huxerui"
+name        = "pluginkit"
+version     = "0.1.0"
+standard    = "c++23"
+license     = "MIT"
+repo        = "https://github.com/HuxerUI/Lib-PluginKit"
+description = "Cross-platform plugin host, typed extension contracts, and isolated worker runtime library for HuxerUI"
+
+# The library's public identity.
+# Hand-maintained modules/pluginkit.cppm omits optional `detail/remote_view.h` (which includes
+# `<huxerui/remote_render_local.h>` from HuxerUI::RemoteRender) and guards iOS-only
+# `SystemExtensionCandidate` behind `#if HPK_PLATFORM_IOS`.
+[package.metadata.huxerui]
+library         = "HuxerUI::PluginKit"
+name            = "PluginKit"
+id              = "org.huxerui.lib.pluginkit"
+namespace       = "huxerui::pluginkit"
+cpp_modules_gen = false
+
+[dependencies]
+huxerui.huxerui      = "0.9.6"
+compat.nlohmann-json = "3.12.0"
+
+[target.'cfg(not(os = "ios"))'.dependencies]
+huxerui.archive = "0.1.2"
+
+[target.'cfg(all(os = "linux", not(env = "android")))'.dependencies]
+compat.openssl = "3.5.10"
+
+[targets.huxerui_pluginkit]
+kind = "lib"
+
+# The module an mcpp consumer imports (`import huxerui.pluginkit;`); a CMake consumer includes `<huxerui/pluginkit.h>`.
+[lib]
+path = "modules/pluginkit.cppm"
+
+[build]
+# build.mcpp selects the exact platform sources (excluding `src/abi_stamp.cpp`) and calls huxerui::rules::configure().
+sources                 = []
+include_dirs            = ["include", "src"]
+private_include_dirs    = ["src"]
+defines                 = ["HPK_SDK_ABI=\"release-0.9.6\""]
+macos_deployment_target = "12.0"
+ios_deployment_target   = "26.0"
+
+[target.windows.build]
+defines = ["WIN32_LEAN_AND_MEAN", "NOMINMAX", "_WIN32_WINNT=0x0A00"]
+
+[target.windows.runtime]
+libraries = ["bcrypt"]
+
+[target.'cfg(all(os = "linux", not(env = "android")))'.build]
+defines = ["_GNU_SOURCE"]
+
+[target.'cfg(all(os = "linux", not(env = "android")))'.runtime]
+libraries = ["dl", "pthread"]
+
+[target.macos.runtime]
+libraries = ["dl", "pthread"]
+
+[target.'cfg(env = "android")'.runtime]
+libraries = ["dl"]
+
+[target.'cfg(os = "ios")'.build]
+cxxflags = ["-fapplication-extension"]
+
+[target.'cfg(os = "ios")'.runtime]
+libraries = ["pthread"]

@@ -1,0 +1,52 @@
+// Select platform worker sources and private include paths for HuxerUI::PluginKit.
+
+import std;
+import mcpp;
+import huxerui.rules;
+
+int main() {
+    const std::string root = mcpp::manifest_dir();
+    const std::string_view os = mcpp::target_os();
+    const std::string_view env = mcpp::target_env();
+
+    huxerui::rules::options options;
+    options.sources = {
+        "src/manager.cpp",
+        "src/extension.cpp",
+        "src/plugin_events.cpp",
+        "src/plugin_settings.cpp",
+        "src/worker_request.cpp",
+    };
+
+    if (os != "ios") {
+        options.sources.push_back("src/package_bundle.cpp");
+    }
+
+    if (env == "android") {
+        options.sources.push_back("platform/android/src/main/cpp/worker_process.cpp");
+        options.sources.push_back("platform/android/src/main/cpp/android_bridge.cpp");
+        mcpp::include_dir((root + "/platform/android/src/main/cpp").c_str());
+    } else if (os == "ios") {
+        options.sources.push_back("platform/ios/src/ios_transport.cpp");
+        options.sources.push_back("platform/ios/src/ios_extension.cpp");
+        options.sources.push_back("platform/ios/src/worker_process.cpp");
+        mcpp::include_dir((root + "/platform/ios/src").c_str());
+        mcpp::include_dir((root + "/platform/ios/PluginKit/Sources/PluginKitBridge/include").c_str());
+    } else if (os == "windows") {
+        options.sources.push_back("platform/windows/src/worker_process.cpp");
+        mcpp::include_dir((root + "/platform/windows/src").c_str());
+    } else if (os == "linux") {
+        options.sources.push_back("src/worker_posix.cpp");
+        options.sources.push_back("platform/linux/src/worker_process.cpp");
+        mcpp::include_dir((root + "/platform/linux/src").c_str());
+    } else if (os == "macos") {
+        options.sources.push_back("src/worker_posix.cpp");
+        options.sources.push_back("platform/macos/src/worker_process.cpp");
+        mcpp::include_dir((root + "/platform/macos/src").c_str());
+    } else {
+        std::cerr << "Lib-PluginKit supports Windows, macOS, Linux, Android, and iOS.\n";
+        return 1;
+    }
+
+    return huxerui::rules::configure(std::move(options)) ? 0 : 1;
+}
